@@ -36,3 +36,9 @@ jobs:
           $path = Join-Path ([Environment]::GetFolderPath('Programs')) 'Rosnicka.lnk'
           $link = (New-Object -ComObject WScript.Shell).CreateShortcut((Resolve-Path -LiteralPath $path).Path)
           if ($link.TargetPath -ne "$bin\rosnicka.exe" -or $link.Arguments) { throw 'Incorrect shortcut.' }
+      - name: Test installer and damaged package rejection
+        run: |
+          $v = (cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json).packages[0].version
+          New-Item -ItemType Directory -Force -Path target/dist | Out-Null
+          Compress-Archive -LiteralPath 'target/debug/rosnicka.exe' -DestinationPath "target/dist/rosnicka-$v-windows-x64.zip"
+          ./scripts/sign.ps1 -DryRun -Version $v

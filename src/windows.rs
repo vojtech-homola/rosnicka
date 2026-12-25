@@ -10,22 +10,62 @@ use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem},
 };
 
+#[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Show,
     Quit,
 }
+
+const SHOW: &str = "rosnicka.show";
+const QUIT: &str = "rosnicka.quit";
+
+// tray-icon installs its click handler only once per process. Keep the queue
+// alive for the window's lifetime, even when the icon is removed and recreated.
+pub fn commands(ctx: egui::Context) -> Receiver<Command> {
+    let (tx, rx) = mpsc::channel();
+    let wake = ctx.clone();
+    let click = tx.clone();
+    MenuEvent::set_event_handler(Some(Arc::new(move |e| {
+        let command = match e.id().as_ref() {
+            SHOW => Command::Show,
+            QUIT => Command::Quit,
+            _ => return,
+        };
+        let _ = tx.send(command);
+        wake.request_repaint();
+    })));
+    TrayIconEvent::set_event_handler(Some(move |e| {
+        if matches!(
+            e,
+            TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            }
+        ) {
+            let _ = click.send(Command::Show);
+            ctx.request_repaint();
+        }
+    }));
+    rx
+}
+
 pub struct Tray {
     _icon: TrayIcon,
     show: MenuItem,
     quit: MenuItem,
-    pub rx: Receiver<Command>,
+}
+
+fn menu_items() -> (MenuItem, MenuItem) {
+    (
+        MenuItem::with_id(SHOW, "Rosnička", true, None),
+        MenuItem::with_id(QUIT, "Exit", true, None),
+    )
 }
 
 impl Tray {
-    pub fn new(ctx: egui::Context, lang: Lang) -> Result<Self> {
+    pub fn new(lang: Lang) -> Result<Self> {
         let menu = Menu::new();
-        let show = MenuItem::new("Rosnička", true, None);
-        let quit = MenuItem::new("Exit", true, None);
+        let (show, quit) = menu_items();
         menu.append_items(&[&show, &quit])?;
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
@@ -33,35 +73,10 @@ impl Tray {
             .with_menu_on_left_click(false)
             .with_icon(Icon::from_rgba(icon::pixels(32), 32, 32)?)
             .build()?;
-        let (tx, rx) = mpsc::channel();
-        let qid = quit.id().clone();
-        let wake = ctx.clone();
-        let click = tx.clone();
-        MenuEvent::set_event_handler(Some(Arc::new(move |e| {
-            let _ = tx.send(if e.id() == &qid {
-                Command::Quit
-            } else {
-                Command::Show
-            });
-            wake.request_repaint();
-        })));
-        TrayIconEvent::set_event_handler(Some(move |e| {
-            if matches!(
-                e,
-                TrayIconEvent::DoubleClick {
-                    button: MouseButton::Left,
-                    ..
-                }
-            ) {
-                let _ = click.send(Command::Show);
-                ctx.request_repaint();
-            }
-        }));
         let tray = Self {
             _icon: icon,
             show,
             quit,
-            rx,
         };
         tray.language(lang);
         Ok(tray)
@@ -85,4 +100,21 @@ pub fn startup(enabled: bool) -> Result<()> {
         return Err(e.into());
     }
     Ok(())
+}
+
+#[test]
+fn menu_commands_survive_recreation() {
+    let queue = commands(egui::Context::default());
+    let handler = MenuEvent::set_event_handler(None).unwrap();
+    // Exercise event dispatch without requiring an interactive Windows shell.
+    for _ in 0..2 {
+        let (show, quit) = menu_items();
+        for item in [&show, &quit] {
+            handler(MenuEvent {
+                id: item.id().clone(),
+            });
+        }
+        assert_eq!(queue.try_recv().unwrap(), Command::Show);
+        assert_eq!(queue.try_recv().unwrap(), Command::Quit);
+    }
 }

@@ -47,9 +47,16 @@ fn run() -> Result<()> {
             .to_owned()
     };
     std::fs::create_dir_all(&dir)?;
-    let guard = std::fs::File::create(dir.join("instance.lock"))?;
+    let guard = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("instance.lock"))?;
     match guard.try_lock() {
-        Ok(()) => (),
+        Ok(()) => {
+            let _ = std::fs::remove_file(dir.join("show"));
+        }
         Err(std::fs::TryLockError::WouldBlock) => {
             std::fs::write(dir.join("show"), [])?;
             return Ok(());
@@ -126,6 +133,8 @@ struct App {
     #[cfg(windows)]
     tray: Option<windows::Tray>,
     #[cfg(windows)]
+    tray_commands: Receiver<windows::Command>,
+    #[cfg(windows)]
     hide_frames: u8,
 }
 impl App {
@@ -138,6 +147,8 @@ impl App {
         );
         let (bus, events) = Bus::new(ctx, path);
         let queries = bus.reader();
+        #[cfg(windows)]
+        let background = cfg.tray && std::env::args_os().any(|a| a == "--background");
         let mut app = Self {
             keys: if preview {
                 Keys::default()
@@ -154,6 +165,8 @@ impl App {
                 end: 0,
             },
             page: Page::Overview,
+            #[cfg(windows)]
+            tray_commands: windows::commands(bus.ctx.clone()),
             bus,
             queries,
             events,
@@ -174,11 +187,7 @@ impl App {
             #[cfg(windows)]
             tray: None,
             #[cfg(windows)]
-            hide_frames: if std::env::args_os().any(|a| a == "--background") {
-                3
-            } else {
-                0
-            },
+            hide_frames: if background { 3 } else { 0 },
         };
         app.configure();
         app.refresh();
@@ -219,7 +228,7 @@ impl App {
             } else if let Some(tray) = &self.tray {
                 tray.language(self.cfg.lang);
             } else {
-                match windows::Tray::new(self.bus.ctx.clone(), self.cfg.lang) {
+                match windows::Tray::new(self.cfg.lang) {
                     Ok(t) => self.tray = Some(t),
                     Err(e) => self.error = e.to_string(),
                 }
@@ -248,6 +257,10 @@ impl App {
         let _ = self.queries.send(self.query);
     }
     fn show(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        {
+            self.hide_frames = 0;
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -316,33 +329,36 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.events();
         ctx.request_repaint_after(Duration::from_secs(1));
-        if std::fs::remove_file(self.bus.path.with_file_name("show")).is_ok() {
-            self.show(ctx);
-        }
+        let activate = std::fs::remove_file(self.bus.path.with_file_name("show")).is_ok();
         #[cfg(windows)]
-        if let Some(tray) = &self.tray {
+        if self.tray.is_some() {
             use egui::ViewportCommand as V;
-            let command = tray.rx.try_recv();
-            match command {
-                Ok(windows::Command::Quit) => {
-                    self.tray = None;
-                    ctx.send_viewport_cmd(V::Close);
+            let mut show = activate;
+            for command in self.tray_commands.try_iter() {
+                match command {
+                    windows::Command::Quit => {
+                        self.tray = None;
+                        ctx.send_viewport_cmd(V::Close);
+                        return;
+                    }
+                    windows::Command::Show => show = true,
                 }
-                Ok(windows::Command::Show) => {
-                    self.hide_frames = 0;
-                    self.show(ctx);
-                }
-                _ if ctx.input(|i| i.viewport().close_requested()) => {
-                    ctx.send_viewport_cmd(V::CancelClose);
-                    ctx.send_viewport_cmd(V::Visible(false));
-                }
-                _ if self.hide_frames > 0 => {
-                    self.hide_frames -= 1;
-                    ctx.send_viewport_cmd(V::Visible(false));
-                    ctx.request_repaint();
-                }
-                _ => (),
             }
+            let closing = ctx.input(|i| i.viewport().close_requested());
+            if closing {
+                ctx.send_viewport_cmd(V::CancelClose);
+            }
+            if show {
+                self.show(ctx);
+            } else if closing || self.hide_frames > 0 {
+                self.hide_frames = self.hide_frames.saturating_sub(1);
+                ctx.send_viewport_cmd(V::Visible(false));
+                ctx.request_repaint();
+            }
+            return;
+        }
+        if activate {
+            self.show(ctx);
         }
     }
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
