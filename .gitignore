@@ -1,0 +1,14 @@
+/target/
+/dist/
+.env*
+*.key
+*.pem
+*.db*
+*.sqlite*
+*.csv
+*.CSV
+settings.json
+.DS_Store
+.vscode/
+.idea/
+Thumbs.db

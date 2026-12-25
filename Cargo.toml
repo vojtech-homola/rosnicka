@@ -1,0 +1,39 @@
+[package]
+name = "rosnicka"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+description = "Local weather dashboard and archive for Ecowitt-compatible stations"
+repository = "https://github.com/vojtech-homola/rosnicka"
+publish = false
+
+[features]
+inspection = ["eframe/inspection"]
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+chrono = "0.4"
+chrono-tz = "0.10"
+csv = "1.4"
+directories = "6"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "accesskit", "clipboard", "x11", "wayland"] }
+egui-phosphor = "0.15"
+egui_plot = "0.39"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "query", "native-tls-no-alpn", "json"] }
+rfd = "0.18"
+rusqlite = { version = "0.44", features = ["bundled","backup"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_urlencoded = "0.7"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "net", "sync", "time", "macros"] }
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6", features = ["windows-native"] }
+tray-icon = "0.29"
+winreg = "0.56"
+
+[profile.release]
+strip = true
