@@ -35,7 +35,7 @@ jobs:
         run: ./scripts/sign.ps1 -DryRun -Version $env:VERSION
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: target/dist/rosnicka-*-windows-x64.zip
+          path: target/dist/rosnicka-${{ steps.version.outputs.number }}-windows-x64.zip
           archive: false
           if-no-files-found: error
 

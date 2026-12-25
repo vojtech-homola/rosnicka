@@ -91,6 +91,8 @@ are development targets only. Linux needs a graphical desktop, a C compiler,
 pkg-config and OpenSSL development headers. See [AGENTS.md](AGENTS.md) for checks.
 
 Windows CI runs formatting, Clippy, tests, compilation and a shortcut check.
+It checks the installer with PowerShell 7 and Windows PowerShell 5.1 and tests
+rejection of modified checksums and archives with PowerShell 7.
 Dispatch **Release** manually to build a ZIP and test the installer with a disposable
 signing key. To publish, merge the version change on main and push the matching
 numeric tag (for example `0.1.0`). The protected release environment supplies
