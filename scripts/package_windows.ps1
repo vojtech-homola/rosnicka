@@ -15,6 +15,7 @@ $archive = Join-Path $dist "rosnicka-$version-windows-x64.zip"
 
 Compress-Archive -Force -DestinationPath $archive -LiteralPath @(
     (Join-Path $targetDirectory 'release/rosnicka.exe'),
+    'scripts/rosnickaupdate.cmd',
     'LICENSE'
 )
 Write-Host "Created $archive"

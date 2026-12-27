@@ -27,6 +27,17 @@ only on part of the day. Prefer straightforward, testable code over infrastructu
   Never log authenticated URLs. Test with synthetic data or isolated temporary databases.
 - Porter's setup is a reference. Keep signing keys and configuration independent.
 
+## Backward compatibility
+
+Most layout, navigation and in-memory display changes can evolve freely. Check
+[COMPATIBILITY.md](COMPATIBILITY.md) when touching saved data or its meaning,
+station and file formats, Windows integration, or the update process. Some
+English labels also serve as SD column aliases or exported CSV values.
+
+For affected changes, explain what happens to existing installations, including
+skipped releases and failed startup. Keep old synthetic examples and add a test
+for any migration. The updater can restore the executable only.
+
 ## Verification
 
 Run the following from the root with the pinned Rust toolchain.

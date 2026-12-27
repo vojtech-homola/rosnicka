@@ -5,10 +5,15 @@
 *.pem
 *.db*
 *.sqlite*
+rosnicka.data
+rosnicka.data-*
+database.json
 *.csv
 *.CSV
 settings.json
 .DS_Store
-.vscode/
+**/.vscode/*
+!/.vscode/launch.json
+!/.vscode/extensions.json
 .idea/
 Thumbs.db

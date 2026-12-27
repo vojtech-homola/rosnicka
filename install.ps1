@@ -85,6 +85,8 @@
         }
 
         Expand-Archive -LiteralPath "$assets/$archive" -DestinationPath $work
+        $launcher = Join-Path $work 'rosnickaupdate.cmd'
+        if (!(Test-Path -LiteralPath $launcher -PathType Leaf)) { throw 'Missing rosnickaupdate.cmd.' }
         $staged = Join-Path $work 'rosnicka.exe'
         if ([Diagnostics.FileVersionInfo]::GetVersionInfo($staged).ProductVersion -cne $Version) {
             throw 'Unexpected executable version.'
@@ -107,11 +109,23 @@
             }
         }
 
-        Move-Item -LiteralPath $staged -Destination $destination -Force
+        $helper = Join-Path $work 'rosnicka-updater.exe'
+        Copy-Item -LiteralPath $staged -Destination $helper
+        # Wait only for the helper. Start-Process -Wait would also wait for the desktop app.
+        $process = Start-Process -FilePath $helper -ArgumentList '--install' -WorkingDirectory $bin -PassThru
+        $process.WaitForExit()
+        if ($process.ExitCode -ne 0) { throw 'Installation failed. Quit Rosnicka and retry.' }
+        Copy-Item -LiteralPath $launcher -Destination $bin -Force
         New-RosnickaShortcut $destination
+        if (($env:Path -split ';') -notcontains $bin) {
+            Write-Host "Add $bin to your user PATH to run rosnickaupdate from any directory."
+        }
         Write-Host "Installed Rosnicka $Version at $destination."
-        Start-Process -FilePath $destination
     } finally {
-        Remove-Item -LiteralPath $work -Recurse -Force
+        if (Test-Path -LiteralPath "$work/previous") {
+            Write-Warning "Previous installation preserved in $work\previous."
+        } else {
+            Remove-Item -LiteralPath $work -Recurse -Force
+        }
     }
 } @args

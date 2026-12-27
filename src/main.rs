@@ -1,10 +1,17 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod aladin;
 mod cloud;
 mod db;
+mod forecast;
 mod icon;
+mod maps;
+mod online;
 mod sd;
+mod settings;
+mod storage;
 mod ui;
+mod update;
 mod weather;
 #[cfg(windows)]
 mod windows;
@@ -14,16 +21,48 @@ use anyhow::Result;
 use cloud::Keys;
 use db::{DAY, Query, View};
 use eframe::egui;
+use settings::Settings;
 use std::{
     path::PathBuf,
     sync::mpsc::{Receiver, Sender},
     time::Duration,
 };
 use weather::*;
-use worker::{Bus, Event, Settings};
+use worker::{Bus, Event};
 
 fn main() {
-    if let Err(e) = run() {
+    let arg = std::env::args_os().nth(1);
+    let command = arg.as_deref().and_then(|a| a.to_str());
+    if command == Some("update") {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+            // Release builds use the GUI subsystem. Only the CLI needs a console.
+            unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+        }
+        if std::env::args_os().nth(2).is_some() {
+            eprintln!("Usage: rosnicka update");
+            std::process::exit(2);
+        }
+        if let Err(e) = update::command() {
+            eprintln!("Update failed. {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if command == Some("--install") {
+        if let Err(e) = update::install::install() {
+            eprintln!("Installation failed. {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let result = if command == Some("--apply-update") {
+        update::install::apply()
+    } else {
+        run()
+    };
+    if let Err(e) = result {
         eprintln!("{e:#}");
         rfd::MessageDialog::new()
             .set_title("Rosnička")
@@ -46,6 +85,7 @@ fn run() -> Result<()> {
             .data_local_dir()
             .to_owned()
     };
+    let dir = std::path::absolute(dir)?;
     std::fs::create_dir_all(&dir)?;
     let guard = std::fs::File::options()
         .read(true)
@@ -63,12 +103,12 @@ fn run() -> Result<()> {
         }
         Err(e) => return Err(e.into()),
     }
-    let path = dir.join("weather.sqlite3");
-    db::init(&path)?;
+    let Some((path, settings)) = storage::startup(&dir)? else {
+        return Ok(());
+    };
     if preview {
         db::seed(&mut db::open(&path)?, now())?;
     }
-    let settings = Settings::load(&path)?;
     let native = egui::IconData {
         rgba: icon::pixels(128),
         width: 128,
@@ -88,6 +128,7 @@ fn run() -> Result<()> {
         Box::new(move |cc| {
             Ok(Box::new(App::new(
                 cc.egui_ctx.clone(),
+                dir,
                 path,
                 settings,
                 preview,
@@ -101,17 +142,29 @@ fn run() -> Result<()> {
 enum Page {
     Overview,
     History,
-    Archive,
+    Forecast,
+    ForecastMaps,
+    Radar,
+    Satellite,
+    Database,
     Settings,
 }
 
 struct App {
     bus: Bus,
+    storage: storage::Storage,
+    forecast: forecast::Forecast,
+    aladin: aladin::Viewer,
+    radar: maps::Viewer,
+    satellite: maps::Viewer,
     events: Receiver<Event>,
     queries: Sender<Query>,
     cfg: Settings,
     edit: Settings,
     keys: Keys,
+    keys_changed: bool,
+    updater: update::Updater,
+    first_frame: bool,
     preview: bool,
     view: Box<View>,
     query: Query,
@@ -126,9 +179,10 @@ struct App {
     progress: Option<(usize, usize, usize)>,
     sync_error: String,
     pending: Option<sd::Preview>,
-    busy: bool,
-    confirm: bool,
+    cleanup: Option<String>,
+    health: ui::Health,
     date: String,
+    calendar_day: Option<chrono::NaiveDate>,
     brand: egui::TextureHandle,
     #[cfg(windows)]
     tray: Option<windows::Tray>,
@@ -138,8 +192,8 @@ struct App {
     hide_frames: u8,
 }
 impl App {
-    fn new(ctx: egui::Context, path: PathBuf, cfg: Settings, preview: bool) -> Self {
-        ui::setup(&ctx, cfg.dark);
+    fn new(ctx: egui::Context, dir: PathBuf, path: PathBuf, cfg: Settings, preview: bool) -> Self {
+        ui::setup(&ctx, cfg.theme);
         let brand = ctx.load_texture(
             "frog",
             egui::ColorImage::from_rgba_unmultiplied([96, 96], &icon::pixels(96)),
@@ -148,8 +202,18 @@ impl App {
         let (bus, events) = Bus::new(ctx, path);
         let queries = bus.reader();
         #[cfg(windows)]
-        let background = cfg.tray && std::env::args_os().any(|a| a == "--background");
+        let background =
+            cfg.tray && !cfg.recovered && std::env::args_os().any(|a| a == "--background");
+        let notice = cfg.recovery_notice().into();
         let mut app = Self {
+            storage: storage::Storage::new(dir),
+            forecast: Default::default(),
+            aladin: Default::default(),
+            radar: Default::default(),
+            satellite: Default::default(),
+            keys_changed: false,
+            updater: update::Updater::new(preview),
+            first_frame: true,
             keys: if preview {
                 Keys::default()
             } else {
@@ -177,12 +241,13 @@ impl App {
             sync: None,
             progress: None,
             sync_error: String::new(),
-            notice: String::new(),
+            notice,
             error: String::new(),
             pending: None,
-            busy: false,
-            confirm: false,
+            cleanup: None,
+            health: Default::default(),
             date: String::new(),
+            calendar_day: None,
             brand,
             #[cfg(windows)]
             tray: None,
@@ -244,7 +309,10 @@ impl App {
             windows::startup(self.edit.startup)?;
         }
         self.edit.save(&self.bus.path)?;
+        self.edit.recovered = self.edit.unavailable_provider.is_some();
         self.cfg = self.edit.clone();
+        self.health.invalidate();
+        self.keys_changed = false;
         self.configure();
         self.notice = self
             .cfg
@@ -271,7 +339,7 @@ impl App {
         for event in self.events.try_iter() {
             match event {
                 Event::Received(at) => {
-                    if at - self.last_packet > 600
+                    if at - self.last_packet > MAX_GAP
                         && self.last_packet > 0
                         && let Some(s) = &self.sync
                     {
@@ -281,11 +349,12 @@ impl App {
                     changed = true;
                 }
                 Event::Changed => changed = true,
+                Event::Health(result) => self.health.finish(result),
                 Event::Listener(Ok(port)) => self.port = Some(port),
                 Event::Listener(Err(e)) => self.listen_error = e,
-                Event::Failed(s) => {
+                Event::Failed(s) => self.error = s,
+                Event::TaskFailed(s) => {
                     self.error = s;
-                    self.busy = false;
                 }
                 Event::View(v) => {
                     if v.query == self.query {
@@ -294,27 +363,29 @@ impl App {
                 }
                 Event::Preview(p) => {
                     self.pending = Some(p);
-                    self.busy = false;
                 }
                 Event::Imported(n) => {
+                    self.health.invalidate();
                     self.notice = format!("{} ∙ {n}", t.t("Přidáno hodnot", "Values added"));
                     changed = true;
-                    self.busy = false;
                 }
                 Event::Compacted(n) => {
+                    self.health.invalidate();
                     self.notice = format!("{} ∙ {n}", t.t("Sloučeno hodnot", "Values compacted"));
                     changed = true;
-                    self.busy = false;
                 }
                 Event::BackedUp => {
                     self.notice = t.t("Uloženo", "Saved").into();
-                    self.busy = false;
                 }
                 Event::Sync(i, n, k) => {
+                    if i == n {
+                        self.health.invalidate();
+                    }
                     self.progress = Some((i, n, k));
                     self.sync_error.clear();
                 }
                 Event::SyncError(e) => {
+                    self.health.invalidate();
                     self.sync_error = e;
                     self.progress = None;
                 }
@@ -325,11 +396,31 @@ impl App {
         }
     }
 }
+impl Drop for App {
+    fn drop(&mut self) {
+        // Stop new writes and drain accepted packets. Storage joins the
+        // foreground job and any folder switch before the instance lock exits.
+        self.sync = None;
+        if let Some(listener) = self.listener.take() {
+            listener.stop();
+        }
+    }
+}
+
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.events();
+        self.poll_storage();
+        if self.poll_updates(ctx) {
+            #[cfg(windows)]
+            {
+                self.tray = None;
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         ctx.request_repaint_after(Duration::from_secs(1));
-        let activate = std::fs::remove_file(self.bus.path.with_file_name("show")).is_ok();
+        let activate = std::fs::remove_file(self.storage.root.join("show")).is_ok();
         #[cfg(windows)]
         if self.tray.is_some() {
             use egui::ViewportCommand as V;
@@ -362,6 +453,13 @@ impl eframe::App for App {
         }
     }
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        if self.updater.installing() {
+            ui.disable();
+        }
         self.content(ui);
+        if self.first_frame && !self.preview {
+            self.first_frame = false;
+            update::install::ready();
+        }
     }
 }
