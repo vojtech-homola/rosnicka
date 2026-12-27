@@ -1,7 +1,6 @@
 use crate::weather::*;
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDateTime, TimeZone};
-use chrono_tz::Tz;
 use std::path::Path;
 
 #[derive(Default)]
@@ -17,7 +16,7 @@ fn normalized(s: &str) -> String {
         .collect::<String>()
         .to_ascii_lowercase()
 }
-fn column(h: &str) -> Option<(&'static Metric, String)> {
+fn column(h: &str) -> Option<(&'static Metric<'static>, String)> {
     let (name, unit) = h.split_once(['(', '[']).unwrap_or((h, ""));
     let name = normalized(name);
     let key = match name.as_str() {
@@ -78,7 +77,7 @@ fn column(h: &str) -> Option<(&'static Metric, String)> {
     Some((m, unit))
 }
 
-fn timestamp(s: &str, tz: Tz, utc: bool) -> Option<i64> {
+fn timestamp(s: &str, utc: bool) -> Option<i64> {
     if let Ok(n) = s.parse::<i64>() {
         return Some(if n > 1_000_000_000_000 { n / 1000 } else { n });
     }
@@ -97,17 +96,20 @@ fn timestamp(s: &str, tz: Tz, utc: bool) -> Option<i64> {
             return if utc {
                 Some(d.and_utc().timestamp())
             } else {
-                tz.from_local_datetime(&d).single().map(|d| d.timestamp())
+                LOCAL_TZ
+                    .from_local_datetime(&d)
+                    .single()
+                    .map(|d| d.timestamp())
             };
         }
     }
     None
 }
 
-pub fn read(paths: &[std::path::PathBuf], tz: Tz, interval: i64) -> Result<Preview> {
+pub fn read(paths: &[std::path::PathBuf], interval: i64) -> Result<Preview> {
     let mut preview = Preview::default();
     for path in paths {
-        if let Err(e) = parse(path, tz, interval, &mut preview) {
+        if let Err(e) = parse(path, interval, &mut preview) {
             preview.unknown.push(format!(
                 "{} ({})",
                 path.file_name().unwrap_or_default().to_string_lossy(),
@@ -121,7 +123,7 @@ pub fn read(paths: &[std::path::PathBuf], tz: Tz, interval: i64) -> Result<Previ
     Ok(preview)
 }
 
-fn parse(path: &Path, tz: Tz, interval: i64, out: &mut Preview) -> Result<()> {
+fn parse(path: &Path, interval: i64, out: &mut Preview) -> Result<()> {
     let bytes = std::fs::read(path)?;
     let text = String::from_utf8_lossy(&bytes).replace('\0', "");
     let text = text.trim_start_matches('\u{feff}');
@@ -184,8 +186,7 @@ fn parse(path: &Path, tz: Tz, interval: i64, out: &mut Preview) -> Result<()> {
         let stamp = date
             .map(|i| format!("{} {}", &r[i], &r[time]))
             .unwrap_or_else(|| r[time].to_string());
-        let Some(ts) =
-            timestamp(&stamp, tz, utc.is_some()).filter(|t| *t >= 946684800 && *t <= limit)
+        let Some(ts) = timestamp(&stamp, utc.is_some()).filter(|t| *t >= 946684800 && *t <= limit)
         else {
             out.skipped += 1;
             continue;
@@ -214,6 +215,7 @@ fn parse(path: &Path, tz: Tz, interval: i64, out: &mut Preview) -> Result<()> {
             out.skipped += 1;
         }
     }
+    // Estimate each file separately. With fewer than two usable gaps, keep the configured interval.
     let mut deltas: Vec<_> = stamps
         .windows(2)
         .map(|p| (p[1] - p[0]).abs())
@@ -232,6 +234,76 @@ fn parse(path: &Path, tz: Tz, interval: i64, out: &mut Preview) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_english_labels_still_import_as_sd_headers() {
+        for (header, expected) in [
+            ("Dew point (°C)", "dewpoint"),
+            ("Apparent temperature (°C)", "apptemp"),
+            ("Rain in last 24h (mm)", "rain24hin"),
+            ("Peak gust today (km/h)", "maxdailygust"),
+            ("Vapour pressure deficit (kPa)", "vpd"),
+        ] {
+            assert_eq!(
+                column(header).map(|(m, _)| m.key),
+                Some(expected),
+                "{header}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_times_use_prague_and_absolute_timestamps_keep_their_instant() {
+        let utc = |s| timestamp(s, true).unwrap();
+        assert_eq!(
+            timestamp("2025-01-02 13:00", false),
+            Some(utc("2025-01-02 12:00"))
+        );
+        assert_eq!(
+            timestamp("2025-07-02 14:00", false),
+            Some(utc("2025-07-02 12:00"))
+        );
+        assert_eq!(timestamp("2025-03-30 02:30", false), None);
+        assert_eq!(timestamp("2025-10-26 02:30", false), None);
+        let first = timestamp("2025-10-26T02:30:00+02:00", false).unwrap();
+        let second = timestamp("2025-10-26T02:30:00+01:00", false).unwrap();
+        assert_eq!(second - first, 3600);
+        assert_eq!(timestamp(&first.to_string(), false), Some(first));
+        assert_eq!(timestamp(&(second * 1000).to_string(), false), Some(second));
+    }
+
+    #[test]
+    fn sd_interval_is_only_a_per_file_fallback() -> Result<()> {
+        let short = tempfile::NamedTempFile::new()?;
+        let regular = tempfile::NamedTempFile::new()?;
+        std::fs::write(
+            short.path(),
+            "DateTime,UV\n2025-07-02 10:00,1\n2025-07-02 10:05,2\n",
+        )?;
+        std::fs::write(
+            regular.path(),
+            "DateTime,UV\n2025-07-02 11:00,3\n2025-07-02 11:01,4\n2025-07-02 11:02,5\n",
+        )?;
+        let paths = [short.path().into(), regular.path().into()];
+        let a = read(&paths, 300)?;
+        let b = read(&paths, 600)?;
+        assert_eq!(
+            a.data.iter().map(|p| p.step).collect::<Vec<_>>(),
+            [300, 300, 60, 60, 60]
+        );
+        assert_eq!(
+            b.data.iter().map(|p| p.step).collect::<Vec<_>>(),
+            [600, 600, 60, 60, 60]
+        );
+        assert!(
+            a.data
+                .iter()
+                .zip(&b.data)
+                .all(|(x, y)| x.ts == y.ts && x.value == y.value)
+        );
+        Ok(())
+    }
+
     #[test]
     fn simultaneous_files() -> Result<()> {
         let file = tempfile::NamedTempFile::new()?;
@@ -241,11 +313,7 @@ mod tests {
             "DateTime(UTC),Solar Rad(w/m2),Piezo Daily Rain(mm)\n2025/01/02 12:00,120,1,\n2025/01/02 12:01,130,1\n2025/01/02 12:02,135,2\n",
         )?;
         std::fs::write(other.path(), "DateTime,Unsupported\n2025/01/02 12:03,1\n")?;
-        let p = read(
-            &[file.path().into(), other.path().into()],
-            chrono_tz::Europe::Prague,
-            1800,
-        )?;
+        let p = read(&[file.path().into(), other.path().into()], 1800)?;
         assert_eq!(p.data.len(), 6);
         assert_eq!(p.data[0].step, 60);
         assert_eq!(p.data[0].ts % 86400, 43200);
@@ -259,7 +327,7 @@ mod tests {
             file.path(),
             "\u{feff}Date;Time;Outdoor Temperature(°F);Wind (m/s);Mystery\n2025-01-02;13:00;50;2,5;12\n2025-10-26;02:00;56;1;2\n",
         )?;
-        let preview = read(&[file.path().into()], chrono_tz::Europe::Prague, 60)?;
+        let preview = read(&[file.path().into()], 60)?;
         assert_eq!(preview.unknown, ["Mystery"]);
         assert_eq!(preview.skipped, 1);
         assert_eq!(preview.data.len(), 2);

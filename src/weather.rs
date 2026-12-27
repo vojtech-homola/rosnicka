@@ -2,6 +2,9 @@
 use chrono::{NaiveDateTime, Utc};
 use std::collections::HashMap;
 
+// Interpret local station times and display all observations and forecasts in Prague.
+pub const LOCAL_TZ: chrono_tz::Tz = chrono_tz::Europe::Prague;
+
 pub const LAN: i64 = 0;
 pub const SD: i64 = 1;
 pub const CLOUD: i64 = 2;
@@ -37,16 +40,16 @@ impl Lang {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Metric {
-    pub key: &'static str,
-    pub cs: &'static str,
-    pub en: &'static str,
-    pub unit: &'static str,
+pub struct Metric<'a> {
+    pub key: &'a str,
+    pub cs: &'a str,
+    pub en: &'a str,
+    pub unit: &'a str,
     pub cloud: &'static str,
     pub digits: usize,
 }
-impl Metric {
-    pub fn name(self, lang: Lang) -> &'static str {
+impl<'a> Metric<'a> {
+    pub fn name(self, lang: Lang) -> &'a str {
         lang.t(self.cs, self.en)
     }
     pub fn format(self, lang: Lang, v: f64) -> String {
@@ -91,9 +94,13 @@ impl Metric {
 }
 macro_rules! metrics {
     ($(($key:literal,$cs:literal,$en:literal,$unit:literal,$cloud:literal,$digits:literal)),* $(,)?)=>{
-        pub const METRICS: &[Metric] = &[$(Metric{key:$key,cs:$cs,en:$en,unit:$unit,cloud:$cloud,digits:$digits}),*];
+        pub const METRICS: &[Metric<'static>] = &[$(Metric{key:$key,cs:$cs,en:$en,unit:$unit,cloud:$cloud,digits:$digits}),*];
     }
 }
+// When retiring a metric from the original archive format, move its definition
+// here so a direct upgrade from an unversioned backup still has the right unit.
+pub const RETIRED_V0: &[Metric<'static>] = &[];
+
 metrics![
     (
         "tempf",
@@ -502,6 +509,48 @@ pub fn packet(body: &[u8], received: i64) -> Vec<Sample> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_keys_keep_their_units_and_source_ids() {
+        // SQLite stores no separate unit. Allow new metrics and display order changes.
+        for (unit, keys) in [
+            (
+                "°C",
+                "tempf tempinf feelslike dewpoint apptemp windchill indewpoint infeelslike inapptemp",
+            ),
+            ("%", "humidity humidityin"),
+            ("km/h", "windspeedmph windgustmph maxdailygust"),
+            ("°", "winddir winddir_avg10m"),
+            ("hPa", "baromrelin baromabsin"),
+            ("kPa", "vpd"),
+            ("mm/h", "rainratein rrain_piezo"),
+            (
+                "mm",
+                "dailyrainin eventrainin hourlyrainin rain24hin weeklyrainin monthlyrainin yearlyrainin totalrainin",
+            ),
+            (
+                "mm",
+                "erain_piezo hrain_piezo drain_piezo wrain_piezo mrain_piezo yrain_piezo rain24_piezo",
+            ),
+            ("W/m²", "solarradiation"),
+            ("", "uv"),
+            ("0/1", "wh65batt wh69batt"),
+            ("V", "wh90batt"),
+        ] {
+            for key in keys.split_ascii_whitespace() {
+                let mut matches = METRICS.iter().chain(RETIRED_V0).filter(|m| m.key == key);
+                assert_eq!(matches.next().map(|m| m.unit), Some(unit), "{key}");
+                assert!(matches.next().is_none(), "duplicate metric {key}");
+            }
+        }
+        assert_eq!([LAN, SD, CLOUD], [0, 1, 2]);
+        // Chart CSV uses the English source names in both interface languages.
+        assert_eq!(
+            [LAN, SD, CLOUD].map(|s| Lang::En.source(s)),
+            ["Station", "SD", "Ecowitt"]
+        );
+    }
+
     #[test]
     fn pressure_deficit_and_piezo() {
         let samples = packet(b"vpd=0.25&drain_piezo=1&last24hrainin=2", 100);

@@ -40,5 +40,17 @@ jobs:
         run: |
           $v = (cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json).packages[0].version
           New-Item -ItemType Directory -Force -Path target/dist | Out-Null
-          Compress-Archive -LiteralPath 'target/debug/rosnicka.exe' -DestinationPath "target/dist/rosnicka-$v-windows-x64.zip"
+          Compress-Archive -LiteralPath @('target/debug/rosnicka.exe', 'scripts/rosnickaupdate.cmd') -DestinationPath "target/dist/rosnicka-$v-windows-x64.zip"
           ./scripts/sign.ps1 -DryRun -Version $v
+      - name: Restore the previous executable if startup fails
+        run: |
+          $bin = Join-Path $env:RUNNER_TEMP 'Rosnicka rollback'
+          $work = Join-Path $bin '.rosnicka-update-test'
+          New-Item -ItemType Directory -Path $work -Force | Out-Null
+          Copy-Item 'target/debug/rosnicka.exe' "$work/rosnicka-updater.exe"
+          # This exits successfully without acknowledging startup.
+          Copy-Item "$env:SystemRoot/System32/whoami.exe" "$work/rosnicka.exe"
+          Set-Content -LiteralPath "$bin/rosnicka.exe" -Value 'previous' -NoNewline
+          $helper = Start-Process -FilePath "$work/rosnicka-updater.exe" -ArgumentList '--install' -Wait -PassThru
+          if ($helper.ExitCode -ne 1 -or !(Test-Path "$work/running")) { throw 'Expected startup failure.' }
+          if ((Get-Content "$bin/rosnicka.exe" -Raw) -cne 'previous') { throw 'Rollback failed.' }

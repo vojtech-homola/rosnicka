@@ -1,10 +1,11 @@
+use crate::settings::Settings;
 use crate::{
     cloud::{self, Keys},
     db::{self, Query, View},
     sd,
     weather::*,
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use axum::{
     Router,
     body::Bytes,
@@ -12,110 +13,22 @@ use axum::{
     http::StatusCode,
     routing::post,
 };
-use serde::{Deserialize, Serialize};
 use std::{
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         mpsc::{self, Receiver, Sender},
     },
     time::Duration,
 };
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Settings {
-    pub lang: Lang,
-    pub dark: bool,
-    pub port: u16,
-    pub listen: bool,
-    pub ip: String,
-    pub tray: bool,
-    pub startup: bool,
-    pub cloud: bool,
-    pub mac: String,
-    pub days: i64,
-    pub zone: String,
-    pub interval: i64,
-}
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            lang: Lang::Cs,
-            dark: false,
-            port: 8080,
-            listen: false,
-            ip: String::new(),
-            tray: true,
-            startup: false,
-            cloud: false,
-            mac: String::new(),
-            days: 90,
-            zone: "Europe/Prague".into(),
-            interval: 1,
-        }
-    }
-}
-impl Settings {
-    pub fn load(path: &Path) -> Result<Self> {
-        use rusqlite::OptionalExtension;
-        let db = db::open(path)?;
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS prefs(id INTEGER PRIMARY KEY, json TEXT NOT NULL)",
-        )?;
-        let text: Option<String> = db
-            .query_row("SELECT json FROM prefs WHERE id=1", [], |r| r.get(0))
-            .optional()?;
-        Ok(text
-            .map(|s| serde_json::from_str(&s))
-            .transpose()?
-            .unwrap_or_default())
-    }
-    pub fn save(&self, path: &Path) -> Result<()> {
-        db::open(path)?.execute(
-            "INSERT OR REPLACE INTO prefs VALUES(1,?)",
-            [serde_json::to_string(self)?],
-        )?;
-        Ok(())
-    }
-    pub fn validate(&self, keys: &Keys) -> Result<()> {
-        let t = self.lang;
-        ensure!(
-            !self.listen
-                || (self.port != 0 && (self.ip.is_empty() || self.ip.parse::<Ipv4Addr>().is_ok())),
-            "{}",
-            t.t("Zkontrolujte IP a port.", "Check the IP and port.")
-        );
-        ensure!(
-            self.zone.parse::<chrono_tz::Tz>().is_ok(),
-            "{}",
-            t.t("Neplatné časové pásmo.", "Invalid time zone.")
-        );
-        ensure!(
-            !self.cloud
-                || (self.mac.split(':').count() == 6
-                    && self
-                        .mac
-                        .split(':')
-                        .all(|s| s.len() == 2 && s.chars().all(|c| c.is_ascii_hexdigit()))
-                    && !keys.app.is_empty()
-                    && !keys.api.is_empty()),
-            "{}",
-            t.t(
-                "Vyplňte MAC adresu a oba klíče.",
-                "Enter the MAC address and both keys."
-            )
-        );
-        Ok(())
-    }
-}
 
 pub enum Event {
     Changed,
     Received(i64),
     View(Box<View>),
     Failed(String),
+    TaskFailed(String),
     Preview(sd::Preview),
     Imported(usize),
     Compacted(usize),
@@ -150,7 +63,7 @@ impl Bus {
     pub fn task(&self, job: impl FnOnce(&Path) -> Result<Event> + Send + 'static) {
         let bus = self.clone();
         std::thread::spawn(move || {
-            bus.send(job(&bus.path).unwrap_or_else(|e| Event::Failed(e.to_string())))
+            bus.send(job(&bus.path).unwrap_or_else(|e| Event::TaskFailed(e.to_string())))
         });
     }
     pub fn reader(&self) -> Sender<Query> {
@@ -241,6 +154,15 @@ async fn receive(bus: Bus, peer: SocketAddr, only: Option<Ipv4Addr>, body: Bytes
 
 pub struct Sync {
     tx: Sender<bool>,
+    active: Arc<Mutex<bool>>,
+}
+impl Drop for Sync {
+    fn drop(&mut self) {
+        // Wait only for an in-progress SQLite write, never for a network request.
+        if let Ok(mut active) = self.active.lock() {
+            *active = false;
+        }
+    }
 }
 impl Sync {
     pub fn request(&self, force: bool) {
@@ -248,6 +170,8 @@ impl Sync {
     }
     pub fn start(bus: Bus, cfg: Settings, keys: Keys) -> Self {
         let (tx, rx) = mpsc::channel::<bool>();
+        let active = Arc::new(Mutex::new(true));
+        let writing = active.clone();
         std::thread::spawn(move || {
             let mut force = false;
             let mut backoff = 30;
@@ -286,6 +210,10 @@ impl Sync {
                             }
                             Err(e) => return Err(e),
                         };
+                        let active = writing.lock().unwrap();
+                        if !*active {
+                            return Ok(false);
+                        }
                         total += cloud::store(&mut db, &cfg.mac, *w, &data)?;
                         bus.send(Event::Sync(i + 1, windows.len(), total));
                         if i == 0 || i % 10 == 9 || i + 1 == windows.len() {
@@ -330,13 +258,29 @@ impl Sync {
                 }
             }
         });
-        Self { tx }
+        Self { tx, active }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn update_checks_are_opt_in_and_persist_across_launches() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("archive");
+        db::init(&path)?;
+        Settings::load(&path)?;
+        let mut cfg: Settings = serde_json::from_str(r#"{"dark":true}"#)?;
+        assert!(!cfg.check_for_updates);
+        assert_eq!(cfg.last_update_check, 0);
+        cfg.check_for_updates = true;
+        cfg.last_update_check = 123456;
+        cfg.save(&path)?;
+        assert!(Settings::load(&path)? == cfg);
+        Ok(())
+    }
+
     #[test]
     fn local_upload_round_trip() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -380,7 +324,7 @@ mod tests {
             },
             now(),
         )?;
-        assert_eq!(view.chart.len(), 1);
+        assert_eq!(view.chart.points.len(), 1);
         assert_eq!(view.latest["tempf"].value, 10.0);
         assert_eq!(view.latest["humidity"].value, 70.0);
         Ok(())
