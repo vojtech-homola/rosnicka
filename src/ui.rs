@@ -1,5 +1,7 @@
 mod aladin;
 mod forecast;
+mod health;
+pub(crate) use health::Health;
 mod maps;
 use crate::{
     App, Page,
@@ -657,6 +659,26 @@ fn extremes(s: &[db::Point]) -> Option<(f64, f64)> {
     )
 }
 
+// Never truncate an archive, its sidecars or an existing file via an alias.
+fn save_chart(
+    path: &std::path::Path,
+    key: &str,
+    unit: &str,
+    points: &[db::Point],
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("csv")),
+        "Vyberte soubor CSV / Choose a CSV file"
+    );
+    let mut tmp =
+        tempfile::NamedTempFile::new_in(path.parent().ok_or_else(|| anyhow::anyhow!("CSV path"))?)?;
+    export_chart(&mut tmp, key, unit, points)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(())
+}
+
 fn export_chart(
     writer: impl std::io::Write,
     key: &str,
@@ -888,17 +910,21 @@ impl App {
             );
         });
         if ui
-            .button(t.t("Exportovat graf do CSV", "Export chart to CSV"))
+            .add_enabled(
+                !self.storage.busy(),
+                Button::new(t.t("Exportovat graf do CSV", "Export chart to CSV")),
+            )
             .clicked()
             && let Some(path) = rfd::FileDialog::new()
+                .add_filter("CSV", &["csv", "CSV"])
                 .set_file_name("rosnicka.csv")
                 .save_file()
         {
             let copy = data.points.clone();
             let key = m.key.to_owned();
             let unit = m.unit.to_owned();
-            self.bus.task(move |_| {
-                export_chart(std::fs::File::create(path)?, &key, &unit, &copy)?;
+            self.run_job(move |_| {
+                save_chart(&path, &key, &unit, &copy)?;
                 Ok(Event::BackedUp)
             });
         }
@@ -970,38 +996,37 @@ impl App {
             ui.label(self.bus.path.display().to_string());
             self.database_controls(ui);
             ui.horizontal(|ui| {
-                if ui.add_enabled(!self.busy, Button::new(t.t("Zálohovat…", "Back up…"))).clicked()
+                if ui
+                    .add_enabled(
+                        !self.storage.busy(),
+                        Button::new(t.t("Zálohovat…", "Back up…")),
+                    )
+                    .clicked()
                     && let Some(folder) = rfd::FileDialog::new()
-                        .set_title(t.t("Vyberte složku pro zálohu bez souboru rosnicka.data", "Choose a backup folder without rosnicka.data"))
+                        .set_title(t.t(
+                            "Vyberte složku pro zálohu bez souboru rosnicka.data",
+                            "Choose a backup folder without rosnicka.data",
+                        ))
                         .pick_folder()
                 {
-                    self.busy = true;
-                    self.bus.task(move |path| {
+                    self.run_job(move |path| {
                         crate::storage::backup(path, &folder, t)?;
                         Ok(Event::BackedUp)
                     });
                 }
-                if ui.add_enabled(!self.busy, Button::new(t.t("Zredukovat starší data…", "Compact older readings…"))).clicked() {
-                    self.confirm = true;
+                if ui
+                    .add_enabled(
+                        !self.storage.busy(),
+                        Button::new(t.t("Zredukovat starší data…", "Compact older readings…")),
+                    )
+                    .clicked()
+                {
+                    self.cleanup = db::latest_day(now()).ok().map(|d| d.to_string());
                 }
             });
-            if self.confirm {
-                ui.label(t.t(
-                    "U dat starších než 365 dní zůstane za každých 5 minut poslední hodnota a nejvyšší náraz větru. Operace je nevratná. Nejprve vytvořte zálohu.",
-                    "For data older than 365 days keep the last sample and peak gust per 5 minutes. This is permanent. Back up first.",
-                ));
-                ui.horizontal(|ui| {
-                    if ui.button(t.t("Potvrdit redukci", "Confirm compaction")).clicked() {
-                        self.confirm = false;
-                        self.busy = true;
-                        self.bus.task(|path| Ok(Event::Compacted(db::compact(&mut db::open(path)?, now())?)));
-                    }
-                    if ui.button(t.t("Zrušit", "Cancel")).clicked() {
-                        self.confirm = false;
-                    }
-                });
-            }
+            self.cleanup_controls(ui);
         });
+        self.database_health(ui);
         panel(ui).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             title(
@@ -1016,7 +1041,7 @@ impl App {
                         sync.request(false);
                     }
                     if ui
-                        .button(t.t("Znovu načíst celé období", "Recheck full period"))
+                        .button(t.t("Znovu prověřit mezery", "Retry unresolved gaps"))
                         .clicked()
                     {
                         sync.request(true);
@@ -1030,20 +1055,18 @@ impl App {
             ui.set_min_width(ui.available_width());
             title(ui, ic::HARD_DRIVE, t.t("Import z karty SD", "SD card import"));
             ui.label(t.t(
-                "Místní časy v CSV se načítají v pásmu Europe/Prague. Interval měření se určí z časů v každém souboru.",
-                "Local CSV times use Europe/Prague. The recording interval is detected from each file’s timestamps.",
+                "Místní časy v CSV se načítají v pásmu Europe/Prague. Rosnička použije skutečné časy měření.",
+                "Local CSV times use Europe/Prague. Rosnička uses the original observation times.",
             ));
             ui.horizontal(|ui| {
-                if ui.add_enabled(!self.busy, Button::new(t.t("Vybrat soubory CSV…", "Select CSV files…"))).clicked()
+                if ui.add_enabled(!self.storage.busy(), Button::new(t.t("Vybrat soubory CSV…", "Select CSV files…"))).clicked()
                     && let Some(paths) = rfd::FileDialog::new().add_filter("CSV", &["csv", "CSV"]).pick_files()
                 {
-                    self.busy = true;
+
                     self.pending = None;
-                    let step = self.cfg.interval * 60;
-                    self.bus.task(move |_| Ok(Event::Preview(sd::read(&paths, step)?)));
+                    self.run_job(move |_| Ok(Event::Preview(sd::read(&paths)?)));
                 }
-                ui.label(format!("{}  {} min", t.t("Náhradní interval", "Fallback interval"), self.cfg.interval));
-                if self.busy {
+                if self.storage.busy() {
                     ui.spinner();
                 }
             });
@@ -1055,12 +1078,12 @@ impl App {
                 if !p.unknown.is_empty() {
                     ui.label(format!("{}  {}", t.t("Nepoužité sloupce", "Ignored columns"), p.unknown.join(", ")));
                 }
-                let enabled = !p.data.is_empty();
+                let enabled = !p.data.is_empty() && !self.storage.busy();
                 ui.horizontal(|ui| {
                     if ui.add_enabled(enabled, Button::new(t.t("Potvrdit import", "Confirm import"))).clicked() {
                         let data = self.pending.take().unwrap().data;
-                        self.busy = true;
-                        self.bus.task(move |path| Ok(Event::Imported(db::insert(&mut db::open(path)?, &data)?)));
+
+                        self.run_job(move |path| Ok(Event::Imported(db::insert(&mut db::open(path)?, &data)?)));
                     }
                     if ui.button(t.t("Zrušit", "Cancel")).clicked() {
                         self.pending = None;
@@ -1130,14 +1153,6 @@ impl App {
                     ui.checkbox(&mut self.edit.tray, t.t("Při zavření skrýt do oznamovací oblasti", "Close to tray"));
                     ui.checkbox(&mut self.edit.startup, t.t("Spustit po přihlášení do Windows", "Start at Windows sign-in"));
                 });
-                ui.horizontal(|ui| {
-                    ui.label(t.t("Interval záznamu SD", "SD recording interval"));
-                    ui.add(DragValue::new(&mut self.edit.interval).range(1..=240).suffix(" min"));
-                });
-                ui.colored_label(muted(ui), t.t(
-                    "Zadejte, jak často konzole ukládá měření na kartu. Rosnička tento interval použije jen tehdy, když ho nedokáže určit z časů v CSV.",
-                    "Enter how often the console saves readings to the card. Rosnička uses this interval only when it cannot detect it from the CSV timestamps.",
-                ));
             });
             panel(ui).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -1170,7 +1185,7 @@ impl App {
                 self.keys_changed |= ui.add(TextEdit::singleline(&mut self.keys.api).password(true)).changed();
                 ui.horizontal(|ui| {
                     ui.label(t.t("Obnovit posledních", "Recover last"));
-                    ui.add(DragValue::new(&mut self.edit.days).range(1..=1460));
+                    ui.add(DragValue::new(&mut self.edit.days).range(1..=crate::cloud::HORIZON));
                     ui.label(t.t("dní", "days"));
                 });
                 ui.colored_label(
@@ -1248,6 +1263,31 @@ mod tests {
         assert_eq!(render(Some(Theme::Dark)), Theme::Light);
         ctx.set_theme(Appearance::System);
         assert_eq!(render(Some(Theme::Dark)), Theme::Dark);
+    }
+
+    #[test]
+    fn exporting_a_chart_never_truncates_an_archive_or_log() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        for name in [
+            "rosnicka.data",
+            "rosnicka.data-wal",
+            "rosnicka.data-shm",
+            "database.json",
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"unchanged")?;
+            assert!(save_chart(&path, "tempf", "°C", &[]).is_err());
+            assert_eq!(std::fs::read(&path)?, b"unchanged");
+        }
+        let csv = dir.path().join("chart.csv");
+        std::fs::hard_link(dir.path().join("rosnicka.data"), &csv)?;
+        save_chart(&csv, "tempf", "°C", &[])?;
+        assert_eq!(
+            std::fs::read(dir.path().join("rosnicka.data"))?,
+            b"unchanged"
+        );
+        assert!(std::fs::read_to_string(csv)?.starts_with("utc,"));
+        Ok(())
     }
 
     #[test]

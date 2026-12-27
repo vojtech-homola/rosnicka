@@ -69,7 +69,7 @@ impl App {
     pub fn can_restart(&self) -> bool {
         self.cfg == self.edit
             && !self.keys_changed
-            && !self.busy
+            && !self.storage.busy()
             && !self.storage.switching()
             && self.pending.is_none()
             && !self.progress.is_some_and(|(i, n, _)| i < n)

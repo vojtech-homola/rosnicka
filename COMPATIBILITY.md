@@ -14,10 +14,10 @@ readiness. A committed migration can therefore outlive a failed update.
 | What can break | What to preserve | Where to check |
 | --- | --- | --- |
 | History appears empty | Preserve the Windows data root `%LOCALAPPDATA%\Rosnicka\data` or `ROSNICKA_DATA_DIR`, the fixed filename `rosnicka.data` and the absolute file path in `database.json`. A missing selected drive must never create a replacement archive. | [Startup](src/main.rs), [database selection](src/storage.rs) |
-| Readings disappear | `samples` is keyed by `(key, ts, source)`. Time is UTC Unix seconds. `step` is seconds, with zero for live readings. Source IDs are LAN 0, SD 1 and Ecowitt 2, in priority order at equal resolution. Preserve 365 days of full detail and peak gusts during compaction. | [Queries, writes and compaction](src/db.rs) |
+| Readings disappear | `samples` is keyed by `(key, ts, source)`. Time is UTC Unix seconds. `step` is seconds, with zero for direct readings and SD points with unknown spacing. Source IDs are LAN 0, SD 1 and Ecowitt 2, in priority order at equal resolution. Preserve 365 days of full detail and peak gusts during compaction. | [Queries, writes and compaction](src/db.rs) |
 | Graphs silently mix units | The metric definition supplies the unit for every historical value. `tempf` already contains °C and `windspeedmph` contains km/h. Keep counters distinct from rates. Use a new key or migrate explicitly when changing a measurement’s meaning. | [Metrics and LAN conversion](src/weather.rs) |
-| Recovery skips gaps | `fetched` tracks successful coverage per station and UTC day, including empty responses. Preserve the through time, resolution and check time. Test overlap and repeat imports without adding rain counters. | [Cloud history](src/cloud.rs), [SD reader](src/sd.rs) |
-| Settings silently reset | Keep old names readable when renaming fields. Preserve types and units, including SD interval in minutes and integer coordinates in ten-thousandths of a degree. | [Settings](src/settings.rs), [location](src/forecast.rs) |
+| Recovery skips gaps | `fetched` records legacy UTC day prefixes. `history_requests` records exact requests. Successful requests can return empty data. Derive coverage from samples. Test overlap and repeat imports without adding rain counters. | [Cloud history](src/cloud.rs), [SD reader](src/sd.rs) |
+| Settings silently reset | Keep old names readable when renaming fields. Preserve types and units, including legacy SD interval in minutes and integer coordinates in ten-thousandths of a degree. | [Settings](src/settings.rs), [location](src/forecast.rs) |
 | Coordinates go to an unintended service | Preserve provider identifiers independently of UI labels. When a provider is unavailable, wait for an explicit choice before fetching a location forecast. | [Providers](src/forecast.rs), [source selector](src/ui/forecast.rs) |
 
 ### Database location
@@ -39,6 +39,22 @@ lets earlier builds with a selector find the new file after an executable
 rollback. Builds predating the selector still use `weather.sqlite3`. The two
 files can diverge once either app records new readings.
 
+### Interrupted writes
+
+Use SQLite WAL and set `synchronous=FULL` on each archive connection. Each
+LAN packet, cloud response with its attempt record, SD import, settings save,
+migration and cleanup commits as one transaction. A normal exit drains the
+active writes and waits for a backup or folder switch. A crash can discard
+an unfinished transaction. Leave the database and journals together. SQLite
+recovers on open. When a nonempty log or rollback journal is present, run
+`quick_check` before migrating. Surface errors and keep the original file.
+
+Use the SQLite backup API with a read transaction. Checkpoint and check new
+files before publishing them without replacement. Never rename a live
+database away from its log. CSV export writes a separate temporary file and
+only accepts a CSV destination. Durability relies on a local filesystem and
+storage that honour flush requests. Keep backups on a separate device.
+
 ### Time and SD imports
 
 The UI, forecast date groups and SD local clock readings always use
@@ -51,9 +67,25 @@ made with a different zone, since the same clock reading can represent a
 different instant.
 
 Preserve UTC source fields, Unix timestamps and explicit offsets. Skip
-ambiguous or nonexistent local readings. The SD `interval` preference is
-the fallback in minutes for a file with fewer than two usable timestamp gaps.
-The archive stores resolution in seconds.
+ambiguous or nonexistent local readings. Valid legacy `interval` settings
+survive for rollback. New SD imports infer row spacing from neighbouring
+timestamps. Existing rows are untouched on upgrade.
+
+### Recovery and compaction
+
+Startup creates missing `history_requests` and `history_failures` tables within
+the schema transaction. Both are independent of the version 0 and 1 tables.
+Older executables ignore them and can fetch a range again after rollback. Never mark
+a full day in `fetched` for a partial request. Save readings and successful
+attempts atomically. Preserve previous checks as retry hints, including empty
+responses. A failed response can only postpone a retry. Check cloud age tiers
+against the exact UTC instant. Limit new recovery to 730 days.
+
+A cleanup date includes the whole Prague date and must leave at least 365
+elapsed days intact. Keep the original timestamps, sources, resolution,
+peak gusts and enough intermediate points to maintain the 330-second limit.
+A later SD import can restore deleted detail. Old compacted databases may
+already have lost intermediate points. Never reconstruct those readings.
 
 ### Measurement changes
 

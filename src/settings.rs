@@ -46,7 +46,6 @@ pub struct Settings {
     pub days: i64,
     pub location: Option<Location>,
     pub provider: Provider,
-    pub interval: i64,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
     #[serde(skip)]
@@ -72,7 +71,6 @@ impl Default for Settings {
             days: 90,
             location: None,
             provider: Default::default(),
-            interval: 1,
             extra: Map::new(),
             recovered: false,
             unavailable_provider: None,
@@ -129,7 +127,14 @@ impl From<Value> for Settings {
         field!(check_for_updates);
         field!(last_update_check, |t: &i64| *t >= 0);
         field!(days, |n| (1..=1460).contains(n));
-        field!(interval, |n| (1..=240).contains(n));
+        cfg.days = cfg.days.min(730);
+        // Keep valid old interval settings for rollback only.
+        if fields
+            .get("interval")
+            .is_some_and(|v| !v.as_i64().is_some_and(|n| (1..=240).contains(&n)))
+        {
+            fields.remove("interval");
+        }
         // Keep valid old zones in extra for rollback. They no longer control local time.
         if let Some(zone) = fields.get("zone")
             && !zone
@@ -363,7 +368,8 @@ mod tests {
             cfg.recovered && cfg.lang == Lang::En && cfg.theme == Appearance::Dark && !cfg.tray
         );
         assert!(cfg.encoded()?.get("zone").is_none());
-        assert_eq!((cfg.interval, cfg.days, cfg.last_update_check), (1, 90, 0));
+        assert_eq!((cfg.days, cfg.last_update_check), (90, 0));
+        assert!(!cfg.extra.contains_key("interval"));
         assert_eq!(cfg.port, 8765);
         assert!(!cfg.listen && !cfg.cloud);
         assert_eq!(cfg.encoded()?["provider"], "RemovedService");
@@ -404,7 +410,7 @@ mod tests {
         put(br#"{"dark":true,"lang":"En","listen":true,"startup":true,"check_for_updates":true,"interval":5,"ip":"127"#)?;
         let cfg = Settings::load(&path)?;
         assert!(cfg.theme == Appearance::Dark && cfg.lang == Lang::En && cfg.recovered);
-        assert_eq!(cfg.interval, 5);
+        assert_eq!(cfg.extra["interval"], 5);
         assert!(!cfg.listen && !cfg.cloud && !cfg.check_for_updates && !cfg.startup);
         cfg.save(&path)?;
         assert!(!Settings::load(&path)?.recovered);

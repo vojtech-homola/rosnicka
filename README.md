@@ -85,11 +85,9 @@ Preview mode uses a synthetic forecast and leaves live imagery offline.
    UTC timestamps and explicit offsets still identify the original instant.
    The reader recognises common English headers and metric and imperial unit labels.
 
-Rosnička estimates the recording interval separately for each CSV. With fewer
-than two usable gaps between timestamps, it uses **Settings → General → SD
-recording interval**. Set this to how often the console writes to the card
-(default one minute). This tells the archive how detailed the readings are
-when comparing overlapping data. It has no effect on the console or live uploads.
+An SD file can contain different recording intervals. Rosnička keeps the
+original timestamps and estimates the spacing near each row. A single
+isolated observation is still useful. There is no interval to configure.
 
 The local HTTP receiver starts disabled. It accepts private IPv4 and loopback
 sources on all IPv4 interfaces. The optional IP filter is not authentication.
@@ -102,11 +100,33 @@ builds keep keys in memory only. Do not share the database or backups.
 
 - Local data has the finest expected detail. Preserve overlapping sources and
   select the finer readings per metric. At equal resolution prefer LAN, SD, cloud.
-- Recovery checks for uncovered cloud history windows at startup, hourly, after
-  waking and when local reports resume after an interruption. It starts with the
-  newest data and leaves a short delay for Ecowitt publication. The default is
-  90 days. Set up to 1460 days for older, progressively coarser history. Use
-  **Recheck full period** to revisit previously scanned windows.
+  When comparing SD and five-minute cloud data, charts allow up to 30 seconds
+  of SD timing drift. Stored timestamps and intervals stay unchanged.
+- **Settings → Database → Database health** shows the first and last reading,
+  the last Ecowitt recovery that added data and gaps in the past 730 days.
+  Select the gap summary to see dates and affected measurements. Overlapping
+  outages count once. The duration spans the readings bounding each gap.
+- A gap exceeds 5 minutes 30 seconds for an observed measurement. Allow 15
+  minutes for uploads. Checks skip battery indicators and derived values such
+  as apparent temperature. Once LAN or SD readings are available, extra fields
+  supplied only by Ecowitt stay visible without creating new gaps. A channel
+  that falls more than a day behind the others appears separately. Its older
+  gaps still count.
+- With recovery enabled, Rosnička checks at startup, hourly, after waking
+  and when uploads resume after an interruption. It checks for history before
+  each active measurement's first reading and groups gaps within half an hour
+  into requests, newest first. The lookback defaults to 90 days and is limited
+  to 730. If a response contains only unrelated timestamps, Rosnička defers
+  that request for six hours and continues with the other gaps.
+  Empty or partial responses can be retried in batches after six hours.
+  A successful check covering data at least 48 hours old stops automatic retries.
+  **Retry unresolved gaps** overrides the wait for missing ranges.
+- Ecowitt provides five-minute history for 90 days, then half-hourly through
+  365 days and four-hourly through 730 days. Coarse results still leave room
+  for SD recovery. Charts connect regularly spaced observations at their
+  recorded interval. This does not change the 5 min 30 s completeness test.
+  Older gaps leave the list automatically. SD imports can still improve
+  readings of any age.
 - Missing observations can only be restored at the available resolution. SD
   records can improve cloud history. Keep original backups. Reimporting the
   same data does not duplicate readings.
@@ -117,8 +137,10 @@ builds keep keys in memory only. Do not share the database or backups.
   outdoor vapour pressure deficit are estimated from local temperature and humidity
   when absent. Other readings depend on the fields sent by the station or Ecowitt.
 - Full resolution is retained by default. **Settings → Database → Compact older readings**
-  keeps one actual reading per source and metric per five minutes after 365 days,
-  preserving peak gusts. Back up first. SQLite reuses freed space.
+  accepts an inclusive Prague date older than 365 days. Each five-minute period
+  keeps the last reading per measurement and source, or the peak wind gust.
+  Extra real readings preserve continuity within 330 seconds and the edges of
+  existing gaps. Back up first. SQLite reuses freed space.
 - The default Windows file is `%LOCALAPPDATA%\Rosnicka\data\rosnicka.data`.
   **Settings → Database → Choose folder** opens that folder’s `rosnicka.data`
   with its saved collection settings. If the file is absent, Rosnička creates
@@ -126,6 +148,11 @@ builds keep keys in memory only. Do not share the database or backups.
 - **Back up** writes `rosnicka.data` to another folder without overwriting an
   existing file. To continue working from that copy, choose its folder.
   The original stays in place. Keep one station per database.
+- Keep the working database on a local disk. Use **Back up** for a consistent
+  copy and keep a separate copy on another drive. Never move or delete the
+  `-wal`, `-shm` or `-journal` files yourself. After a crash, reopen the same
+  folder so SQLite can recover committed writes. An unfinished import or
+  cleanup rolls back as a unit. You can repeat it after reopening.
 - Rosnička remembers the selection in `database.json` in the default data
   directory. If the file or drive is missing at startup, choose a folder
   explicitly or quit and reconnect the drive.

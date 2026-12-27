@@ -25,6 +25,7 @@ use std::{
 
 pub enum Event {
     Changed,
+    Health(Result<cloud::Report>),
     Received(i64),
     View(Box<View>),
     Failed(String),
@@ -60,11 +61,14 @@ impl Bus {
             self.ctx.request_repaint();
         }
     }
-    pub fn task(&self, job: impl FnOnce(&Path) -> Result<Event> + Send + 'static) {
+    pub fn task(
+        &self,
+        job: impl FnOnce(&Path) -> Result<Event> + Send + 'static,
+    ) -> std::thread::JoinHandle<()> {
         let bus = self.clone();
         std::thread::spawn(move || {
             bus.send(job(&bus.path).unwrap_or_else(|e| Event::TaskFailed(e.to_string())))
-        });
+        })
     }
     pub fn reader(&self) -> Sender<Query> {
         let (tx, rx) = mpsc::channel();
@@ -140,7 +144,15 @@ async fn receive(bus: Bus, peer: SocketAddr, only: Option<Ipv4Addr>, body: Bytes
         return StatusCode::BAD_REQUEST;
     }
     let path = bus.path.clone();
-    match tokio::task::spawn_blocking(move || db::insert(&mut db::open(&path)?, &samples)).await {
+    match tokio::task::spawn_blocking(move || {
+        let mut conn = db::open(&path)?;
+        // A large import or compaction owns the only write lock. Give LAN
+        // uploads extra time to commit instead of dropping them after 10 s.
+        conn.busy_timeout(Duration::from_secs(120))?;
+        db::insert(&mut conn, &samples)
+    })
+    .await
+    {
         Ok(Ok(_)) => {
             bus.send(Event::Received(at));
             StatusCode::OK
@@ -182,6 +194,7 @@ impl Sync {
                     let client = cloud::client()?;
                     let mut total = 0;
                     let mut failed = None;
+                    let mut deferred = None;
                     bus.send(Event::Sync(0, windows.len(), 0));
                     for (i, w) in windows.iter().enumerate() {
                         // Disconnected means settings changed. Stop before saving any more responses.
@@ -214,7 +227,16 @@ impl Sync {
                         if !*active {
                             return Ok(false);
                         }
-                        total += cloud::store(&mut db, &cfg.mac, *w, &data)?;
+                        match data {
+                            cloud::History::Readings(samples) => {
+                                total += cloud::store(&mut db, &cfg.mac, *w, &samples)?;
+                            }
+                            cloud::History::InvalidRange(e) => {
+                                cloud::defer(&mut db, &cfg.mac, *w, now())?;
+                                deferred = Some(e);
+                            }
+                        }
+                        drop(active);
                         bus.send(Event::Sync(i + 1, windows.len(), total));
                         if i == 0 || i % 10 == 9 || i + 1 == windows.len() {
                             bus.send(Event::Changed);
@@ -222,6 +244,9 @@ impl Sync {
                     }
                     if let Some(e) = failed {
                         return Err(e);
+                    }
+                    if let Some(e) = deferred {
+                        bus.send(Event::SyncError(e.to_string()));
                     }
                     Ok(false)
                 };

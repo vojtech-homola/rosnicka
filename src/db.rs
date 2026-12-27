@@ -1,7 +1,9 @@
+mod compact;
 use crate::weather::*;
 use anyhow::{Result, ensure};
+pub use compact::{compact, latest_day};
 use rusqlite::{Connection, params};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 pub const DAY: i64 = 86400;
@@ -18,20 +20,43 @@ fn schema(db: &Connection) -> Result<i64> {
 
 pub fn open(path: &Path) -> Result<Connection> {
     let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    db.busy_timeout(std::time::Duration::from_secs(10))?;
+    configure(&db)?;
     schema(&db)?;
     Ok(db)
 }
 
 pub fn init(path: &Path) -> Result<()> {
     let mut db = Connection::open(path)?;
-    db.busy_timeout(std::time::Duration::from_secs(10))?;
+    configure(&db)?;
     migrate(&mut db)
+}
+
+// Unlike WAL mode, synchronous is local to each connection. Set it before
+// reading the schema, including on connections that may recover a journal.
+fn configure(db: &Connection) -> Result<()> {
+    db.busy_timeout(std::time::Duration::from_secs(10))?;
+    db.pragma_update(None, "synchronous", "FULL")?;
+    #[cfg(target_os = "macos")]
+    db.pragma_update(None, "fullfsync", true)?;
+    Ok(())
+}
+
+pub fn check(db: &Connection) -> Result<()> {
+    let result: String = db.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+    ensure!(
+        result == "ok",
+        "Chyba integrity databáze / Database integrity error. {result}"
+    );
+    Ok(())
 }
 
 pub fn migrate(db: &mut Connection) -> Result<()> {
     schema(db)?;
-    db.pragma_update(None, "journal_mode", "WAL")?;
+    let mode: String = db.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;
+    ensure!(
+        mode == "wal" || (mode == "memory" && db.path().is_none_or(str::is_empty)),
+        "Režim WAL není dostupný / WAL unavailable"
+    );
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     // Both new files and the original unversioned archives start at zero.
     // The added table is independent of every query made by the old executable.
@@ -56,7 +81,17 @@ pub fn migrate(db: &mut Connection) -> Result<()> {
         tx.pragma_update(None, "user_version", 1)?;
     }
     tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS prefs(id INTEGER PRIMARY KEY, json TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS prefs(id INTEGER PRIMARY KEY, json TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS history_requests(
+             station TEXT NOT NULL, start INTEGER NOT NULL, until INTEGER NOT NULL,
+             step INTEGER NOT NULL, checked INTEGER NOT NULL, recovered INTEGER,
+             PRIMARY KEY(station,start,until,step)
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS history_failures(
+             station TEXT NOT NULL, start INTEGER NOT NULL, until INTEGER NOT NULL,
+             step INTEGER NOT NULL, retry_after INTEGER NOT NULL,
+             PRIMARY KEY(station,start,until,step)
+         ) WITHOUT ROWID;",
     )?;
     register_metrics(&tx, METRICS)?;
     tx.commit()?;
@@ -84,19 +119,28 @@ fn register_metrics(db: &Connection, metrics: &[Metric]) -> Result<()> {
 
 pub fn insert(db: &mut Connection, data: &[Sample]) -> Result<usize> {
     let tx = db.transaction()?;
+    let count = insert_rows(&tx, data)?;
+    tx.commit()?;
+    Ok(count)
+}
+
+pub(crate) fn insert_rows(tx: &rusqlite::Transaction<'_>, data: &[Sample]) -> Result<usize> {
     let mut count = 0;
     {
+        // An isolated SD row has unknown cadence. It must not replace a
+        // measured interval, and reimporting a longer file can improve it.
         let mut stmt = tx.prepare_cached(
             "INSERT INTO samples(key,ts,source,step,value) VALUES(?,?,?,?,?)
             ON CONFLICT(key,ts,source) DO UPDATE SET step=excluded.step,value=excluded.value
-            WHERE excluded.step < samples.step OR
-             (excluded.step = samples.step AND excluded.value <> samples.value)",
+            WHERE (excluded.step = samples.step AND excluded.value <> samples.value) OR
+              CASE WHEN excluded.source = ?6 AND (excluded.step = 0 OR samples.step = 0)
+                   THEN excluded.step > samples.step
+                   ELSE excluded.step < samples.step END",
         )?;
         for s in data {
-            count += stmt.execute(params![s.key, s.ts, s.source, s.step, s.value])?;
+            count += stmt.execute(params![s.key, s.ts, s.source, s.step, s.value, SD])?;
         }
     }
-    tx.commit()?;
     Ok(count)
 }
 
@@ -159,6 +203,27 @@ pub struct Point {
     pub value: f64,
 }
 impl Point {
+    // Small drift in an SD logger's five-minute cadence should not give the
+    // cloud priority. Keep the actual interval for display and export.
+    fn priority(self) -> (i64, i64) {
+        if self.source == SD && (300..=MAX_GAP).contains(&self.step) {
+            (300, SD)
+        } else {
+            (self.step, self.source)
+        }
+    }
+
+    // A regularly sampled coarse series can still form a line. The stricter
+    // coverage and cleanup threshold remains independent of chart rendering.
+    fn gap_to(self, next: Point) -> bool {
+        let cadence = if self.source == next.source {
+            self.step.min(next.step)
+        } else {
+            0
+        };
+        next.ts - self.ts > MAX_GAP.max(cadence.saturating_add(30))
+    }
+
     pub(crate) fn sample(self, key: &'static str) -> Sample {
         let Self {
             ts,
@@ -187,37 +252,112 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Point> {
 
 // Select per measurement, never per packet. A missing channel can be recovered
 // even when a different sensor was reporting continuously.
-fn best(mut points: Vec<Point>) -> Vec<Point> {
-    let mut occupied = HashSet::new();
-    let mut minutes = HashSet::new();
-    points.sort_by_key(|s| (s.step, s.source));
-    points.retain(|p| {
-        if p.step == 0 {
-            minutes.insert(p.ts / 60);
-            return true;
-        }
-        let bin = p.ts / p.step;
-        if !occupied.insert((bin, p.step)) {
-            return false;
-        }
-        let start = bin * p.step / 60;
-        let width = (p.step / 60).max(1);
-        // Keep a sparse coarse observation unless most of its bucket already
-        // has finer coverage. Never add those estimates to a rain counter.
-        if (start..start + width)
-            .filter(|m| minutes.contains(m))
-            .count() as i64
-            * 2
-            >= width
-        {
-            return false;
-        }
-        minutes.extend(start..start + width);
-        true
-    });
-    points.sort_by_key(|s| s.ts);
+fn best(mut points: Vec<Point>, previous: Option<Point>, next: Option<Point>) -> Vec<Point> {
+    struct Slot {
+        priority: (i64, i64),
+        live: bool,
+        sd_count: usize,
+    }
+    // Prefer detail on matching timestamps. Keep irregular observations from
+    // the same source, even if they land inside a single nominal interval.
+    points.sort_by_key(|s| (s.ts, s.priority()));
     points.dedup_by_key(|s| s.ts);
+    let mut live_minutes = HashSet::new();
+    let mut slots = HashMap::new();
+    for p in &points {
+        let priority = p.priority();
+        let slot = slots.entry(p.ts / 300).or_insert(Slot {
+            priority,
+            live: false,
+            sd_count: 0,
+        });
+        slot.priority = slot.priority.min(priority);
+        if p.source == LAN {
+            live_minutes.insert(p.ts / 60);
+            slot.live = true;
+        } else if p.source == SD {
+            slot.sd_count += 1;
+        }
+    }
+    let live = |id| slots.get(&id).is_some_and(|s| s.live);
+    let mut keep: Vec<_> = points
+        .iter()
+        .map(|p| {
+            let id = p.ts / 300;
+            let slot = &slots[&id];
+            match p.source {
+                LAN => true,
+                SD => {
+                    let sparse =
+                        p.step >= 300 || (slot.sd_count == 1 && live(id - 1) && live(id + 1));
+                    !(live_minutes.contains(&(p.ts / 60))
+                        || (sparse && slot.live)
+                        || slot.priority.1 == CLOUD)
+                }
+                _ => {
+                    if slot.priority.1 != CLOUD {
+                        return false;
+                    }
+                    // Evaluate a cloud aggregate in five-minute units, even
+                    // after cleanup has reduced a formerly dense LAN series.
+                    let width = (p.step / 300).clamp(1, 288);
+                    let start = id / width * width;
+                    let covered = (start..start + width)
+                        .filter_map(|m| slots.get(&m))
+                        .filter(|s| s.priority < (p.step, CLOUD))
+                        .map(|s| s.priority.0.max(300))
+                        .sum::<i64>();
+                    covered * 2 < width * 300
+                }
+            }
+        })
+        .collect();
+    // Two local readings 302 seconds apart can straddle a whole five-minute
+    // slot (e.g. 12:04:59 and 12:10:01). No extra cloud point is needed.
+    let mut left = previous.filter(|p| p.source != CLOUD);
+    let mut from = 0;
+    for (i, p) in points.iter().chain(next.as_ref()).enumerate() {
+        if p.source == CLOUD || keep.get(i) == Some(&false) {
+            continue;
+        }
+        if left.is_some_and(|a| p.ts - a.ts <= MAX_GAP) {
+            keep[from..i].fill(false);
+        }
+        from = i + 1;
+        left = Some(*p);
+    }
+    // Only reintroduce a suppressed day-edge observation if the adjoining
+    // batch would otherwise lose continuity or widen an existing outage.
+    if let Some(prev) = previous
+        && let Some(i) = keep.iter().position(|k| *k)
+        && prev.gap_to(points[i])
+    {
+        keep[0] = true;
+    }
+    if let Some(next) = next
+        && let Some(i) = keep.iter().rposition(|k| *k)
+        && points[i].gap_to(next)
+    {
+        *keep.last_mut().unwrap() = true;
+    }
+    let mut last: Option<usize> = None;
+    for i in 0..keep.len() {
+        if !keep[i] {
+            continue;
+        }
+        if let Some(j) = last
+            && i > j + 1
+            && points[j].gap_to(points[i])
+        {
+            compact::bridges(&points[j..=i], &mut keep[j..=i]);
+        }
+        last = Some(i);
+    }
     points
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(p, k)| k.then_some(p))
+        .collect()
 }
 
 #[derive(Default)]
@@ -252,7 +392,7 @@ impl Series {
         let mut new_segment = previous.is_none();
         for &p in chunk {
             if let Some(a) = previous {
-                new_segment |= p.ts - a.ts > 2 * a.step.max(p.step).max(60);
+                new_segment |= a.gap_to(p);
             }
             previous = Some(p);
             if keep.is_some_and(|times| !times.contains(&p.ts)) {
@@ -274,8 +414,8 @@ fn series(db: &Connection, key: &str, start: i64, end: i64) -> Result<Series> {
     let mut out = Series::default();
     let mut day = -1;
     let bucket = ((end - start) / 1500).max(1);
-    let mut flush = |batch: &mut Vec<Point>| {
-        let selected = best(std::mem::take(batch));
+    let mut flush = |batch: &mut Vec<Point>, next| {
+        let selected = best(std::mem::take(batch), out.points.last().copied(), next);
         for chunk in selected.chunk_by(|a, b| a.ts / bucket == b.ts / bucket) {
             out.append_bucket(chunk);
         }
@@ -283,12 +423,12 @@ fn series(db: &Connection, key: &str, start: i64, end: i64) -> Result<Series> {
     for p in rows {
         let p = p?;
         if p.ts / DAY != day {
-            flush(&mut batch);
+            flush(&mut batch, Some(p));
             day = p.ts / DAY;
         }
         batch.push(p);
     }
-    flush(&mut batch);
+    flush(&mut batch, None);
     out.boundaries.push(out.points.len());
     Ok(out)
 }
@@ -319,7 +459,7 @@ pub fn view(db: &Connection, query: Query, at: i64) -> Result<View> {
         )?);
         // A live reading already has the finest resolution. For interval data,
         // resolve overlaps on the last UTC day in the same order as History.
-        let latest = if p.step == 0 {
+        let latest = if p.source == LAN && p.step == 0 {
             p
         } else {
             let mut day = vec![p];
@@ -331,7 +471,7 @@ pub fn view(db: &Connection, query: Query, at: i64) -> Result<View> {
                 day.push(sample);
             }
             day.reverse();
-            best(day).pop().unwrap()
+            best(day, None, None).pop().unwrap()
         };
         v.latest.insert(m.key, latest.sample(m.key));
     }
@@ -372,30 +512,6 @@ pub fn view(db: &Connection, query: Query, at: i64) -> Result<View> {
         v.chart = series(db, m.key, start, end)?;
     }
     Ok(v)
-}
-
-// Only compact complete UTC days. Keep an actual sample with its time and
-// source. Never average compass bearings or add cumulative rainfall counters.
-pub fn compact(db: &mut Connection, at: i64) -> Result<usize> {
-    let cutoff = (at / DAY - 365) * DAY;
-    let tx = db.transaction()?;
-    let count = tx.execute(
-        "DELETE FROM samples WHERE (key,ts,source) IN (
-        SELECT key,ts,source FROM (
-            SELECT key,ts,source,row_number() OVER (
-                PARTITION BY key,source,ts/300
-                ORDER BY CASE WHEN key='windgustmph' THEN value END DESC,ts DESC
-            ) AS position FROM samples WHERE ts<? AND step<=300
-        ) WHERE position>1
-    )",
-        [cutoff],
-    )?;
-    tx.execute(
-        "UPDATE samples SET step=300 WHERE step<300 AND ts<?",
-        [cutoff],
-    )?;
-    tx.commit()?;
-    Ok(count)
 }
 
 pub fn seed(db: &mut Connection, at: i64) -> Result<()> {
@@ -619,6 +735,223 @@ mod tests {
     }
 
     #[test]
+    fn isolated_sd_rows_never_override_live_or_better_sd_detail() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        migrate(&mut db)?;
+        let live = Sample {
+            key: "tempf",
+            ts: 600,
+            source: LAN,
+            step: 0,
+            value: 10.,
+        };
+        let isolated = Sample {
+            ts: 630,
+            source: SD,
+            value: 11.,
+            ..live
+        };
+        let timed = Sample {
+            step: 60,
+            ..isolated
+        };
+        insert(&mut db, &[live, isolated, Sample { source: SD, ..live }])?;
+        let v = view(&db, Query::default(), DAY)?;
+        assert_eq!(v.latest["tempf"], live);
+        assert_eq!(v.chart.points.last().unwrap().sample("tempf"), live);
+        assert_eq!(insert(&mut db, &[timed])?, 1);
+        assert_eq!(insert(&mut db, &[isolated])?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn overlap_filter_keeps_bridges_within_and_across_days() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        migrate(&mut db)?;
+        let points = [
+            (DAY - 60, LAN, 0),
+            (DAY - 10, SD, 60),
+            (DAY + 320, LAN, 0),
+            (DAY + 600, CLOUD, 300),
+            (DAY + 720, LAN, 0),
+            (DAY + 780, LAN, 0),
+            (DAY + 840, LAN, 0),
+        ]
+        .map(|(ts, source, step)| Sample {
+            key: "tempf",
+            ts,
+            source,
+            step,
+            value: 1.,
+        });
+        insert(&mut db, &points)?;
+        let series = series(&db, "tempf", 0, DAY * 2)?;
+        assert_eq!(series.segments().count(), 1);
+        assert_eq!(series.points.len(), points.len());
+        Ok(())
+    }
+
+    #[test]
+    fn offset_cloud_buckets_do_not_reappear_at_midnight_or_after_cleanup() -> Result<()> {
+        for (source, step, cloud_step) in [
+            (SD, 300, 300),
+            (SD, 300, 1800),
+            (LAN, 60, 300),
+            (LAN, 300, 300),
+        ] {
+            let mut db = Connection::open_in_memory()?;
+            migrate(&mut db)?;
+            let mut data = vec![];
+            for ts in (0..2 * DAY).step_by(step) {
+                data.push(Sample {
+                    key: "tempf",
+                    ts: ts + 35,
+                    source,
+                    step: if source == LAN { 0 } else { step as i64 },
+                    value: 1.,
+                });
+                if ts % cloud_step == 0 {
+                    data.push(Sample {
+                        key: "tempf",
+                        ts,
+                        source: CLOUD,
+                        step: cloud_step,
+                        value: 2.,
+                    });
+                }
+                if source == LAN && ts % 300 == 0 {
+                    data.push(Sample {
+                        key: "tempf",
+                        ts: ts + 120,
+                        source: SD,
+                        step: 300,
+                        value: 3.,
+                    });
+                }
+            }
+            insert(&mut db, &data)?;
+            for pass in 0..2 {
+                let chart = series(&db, "tempf", 0, 2 * DAY)?;
+                assert!(
+                    chart.points.iter().all(|p| p.source == source),
+                    "{source} / {step} / {cloud_step} on pass {pass}"
+                );
+                assert_eq!(chart.segments().count(), 1);
+                compact(&mut db, 400 * DAY, "1970-01-03".parse()?)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sd_clock_drift_keeps_local_readings_and_their_exact_intervals() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        migrate(&mut db)?;
+        let mut data = vec![];
+        for ts in (0..=1800).step_by(300) {
+            data.push(Sample {
+                key: "tempf",
+                ts,
+                source: CLOUD,
+                step: 300,
+                value: 99.,
+            });
+        }
+        let sd = [
+            (0, 301),
+            (301, 298),
+            (599, 298),
+            (901, 301),
+            (1202, 301),
+            (1503, 301),
+            (1804, 301),
+        ]
+        .map(|(ts, step)| Sample {
+            key: "tempf",
+            ts,
+            source: SD,
+            step,
+            value: 1.,
+        });
+        data.extend(sd);
+        insert(&mut db, &data)?;
+        let chart = series(&db, "tempf", 0, 2100)?;
+        let shown = chart
+            .points
+            .iter()
+            .map(|p| p.sample("tempf"))
+            .collect::<Vec<_>>();
+        assert_eq!(shown, sd);
+        assert_eq!(chart.segments().count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn slower_sd_readings_only_reappear_where_the_cloud_has_a_hole() -> Result<()> {
+        for step in [360, 600, 900, 1800] {
+            let mut db = Connection::open_in_memory()?;
+            migrate(&mut db)?;
+            let mut data = vec![];
+            for ts in (0..2 * DAY).step_by(300) {
+                data.push(Sample {
+                    key: "tempf",
+                    ts,
+                    source: CLOUD,
+                    step: 300,
+                    value: 1.,
+                });
+            }
+            for t in (0..2 * DAY).step_by(step) {
+                data.push(Sample {
+                    key: "tempf",
+                    ts: t + 20,
+                    source: SD,
+                    step: step as i64,
+                    value: 2.,
+                });
+            }
+            insert(&mut db, &data)?;
+            let full = view(&db, Query::default(), 2 * DAY)?;
+            assert!(full.chart.points.iter().all(|p| p.source == CLOUD));
+            assert_eq!(full.latest["tempf"].source, CLOUD);
+            assert_eq!(full.chart.segments().count(), 1);
+            db.execute(
+                "DELETE FROM samples WHERE source=? AND ts=?",
+                params![CLOUD, DAY],
+            )?;
+            let repaired = series(&db, "tempf", 0, 2 * DAY)?;
+            let sd: Vec<_> = repaired.points.iter().filter(|p| p.source == SD).collect();
+            assert_eq!(sd.len(), 1);
+            assert_eq!(sd[0].ts, DAY + 20);
+            assert_eq!(repaired.segments().count(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn coarse_history_connects_regular_readings_and_breaks_at_missing_intervals() -> Result<()> {
+        for (source, step) in [(SD, 600), (CLOUD, 1800), (CLOUD, 14400)] {
+            let mut db = Connection::open_in_memory()?;
+            migrate(&mut db)?;
+            let data = (0..365 * DAY)
+                .step_by(step)
+                .map(|ts| Sample {
+                    key: "tempf",
+                    ts,
+                    source,
+                    step: step as i64,
+                    value: 1.,
+                })
+                .collect::<Vec<_>>();
+            insert(&mut db, &data)?;
+            assert_eq!(series(&db, "tempf", 0, 365 * DAY)?.segments().count(), 1);
+            db.execute("DELETE FROM samples WHERE ts=?", [120 * DAY])?;
+            assert_eq!(series(&db, "tempf", 0, 365 * DAY)?.segments().count(), 2);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn long_ranges_keep_gaps_and_extrema_inside_a_display_bucket() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("test.db");
@@ -711,10 +1044,12 @@ mod tests {
             series(&db, "tempf", 0, 1200)?.points.last().unwrap().value,
             3.
         );
-        assert_eq!(compact(&mut db, DAY * 365)?, 0);
-        assert_eq!(compact(&mut db, DAY * 367)?, 1);
-        assert_eq!(compact(&mut db, DAY * 367)?, 0);
-        assert_eq!(series(&db, "tempf", 0, 1200)?.points[0].value, 7.);
+        let through = "1970-01-01".parse()?;
+        assert!(compact(&mut db, DAY * 365, through).is_err());
+        // The first and last direct observations bound the run.
+        assert_eq!(compact(&mut db, DAY * 367, through)?, 0);
+        assert_eq!(compact(&mut db, DAY * 367, through)?, 0);
+        assert_eq!(series(&db, "tempf", 0, 1200)?.points[1].value, 7.);
         Ok(())
     }
 }

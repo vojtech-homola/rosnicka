@@ -106,10 +106,10 @@ fn timestamp(s: &str, utc: bool) -> Option<i64> {
     None
 }
 
-pub fn read(paths: &[std::path::PathBuf], interval: i64) -> Result<Preview> {
+pub fn read(paths: &[std::path::PathBuf]) -> Result<Preview> {
     let mut preview = Preview::default();
     for path in paths {
-        if let Err(e) = parse(path, interval, &mut preview) {
+        if let Err(e) = parse(path, &mut preview) {
             preview.unknown.push(format!(
                 "{} ({})",
                 path.file_name().unwrap_or_default().to_string_lossy(),
@@ -123,7 +123,7 @@ pub fn read(paths: &[std::path::PathBuf], interval: i64) -> Result<Preview> {
     Ok(preview)
 }
 
-fn parse(path: &Path, interval: i64, out: &mut Preview) -> Result<()> {
+fn parse(path: &Path, out: &mut Preview) -> Result<()> {
     let bytes = std::fs::read(path)?;
     let text = String::from_utf8_lossy(&bytes).replace('\0', "");
     let text = text.trim_start_matches('\u{feff}');
@@ -172,7 +172,6 @@ fn parse(path: &Path, interval: i64, out: &mut Preview) -> Result<()> {
         return Ok(());
     }
     let first_index = out.data.len();
-    let mut stamps = Vec::new();
     let limit = now() + 300;
     for row in reader.records() {
         let Ok(r) = row else {
@@ -191,7 +190,6 @@ fn parse(path: &Path, interval: i64, out: &mut Preview) -> Result<()> {
             out.skipped += 1;
             continue;
         };
-        stamps.push(ts);
         let before = out.data.len();
         for (i, m, unit) in &cols {
             if let Some(value) = r
@@ -207,7 +205,7 @@ fn parse(path: &Path, interval: i64, out: &mut Preview) -> Result<()> {
                     ts,
                     value,
                     source: SD,
-                    step: interval,
+                    step: 0,
                 });
             }
         }
@@ -215,18 +213,28 @@ fn parse(path: &Path, interval: i64, out: &mut Preview) -> Result<()> {
             out.skipped += 1;
         }
     }
-    // Estimate each file separately. With fewer than two usable gaps, keep the configured interval.
-    let mut deltas: Vec<_> = stamps
-        .windows(2)
-        .map(|p| (p[1] - p[0]).abs())
-        .filter(|s| *s > 0 && *s <= 14400)
-        .collect();
-    if deltas.len() >= 2 {
-        let mid = (deltas.len() - 1) / 2;
-        let step = *deltas.select_nth_unstable(mid).1;
-        for p in &mut out.data[first_index..] {
-            p.step = step;
+    // Sort once per file. Duplicates and missing fields do not change the row cadence.
+    // Use the nearer neighbour around a cadence change or outage. Zero means
+    // a point observation when there is no evidence for a recording interval.
+    let mut rows = &mut out.data[first_index..];
+    rows.sort_by_key(|s| s.ts);
+    let mut previous = None;
+    while let Some(first) = rows.first() {
+        let ts = first.ts;
+        let n = rows.iter().take_while(|r| r.ts == ts).count();
+        let (row, rest) = rows.split_at_mut(n);
+        let step = previous
+            .map(|p: i64| ts - p)
+            .into_iter()
+            .chain(rest.first().map(|r| r.ts - ts))
+            .filter(|&delta| delta <= 4 * 3600)
+            .min()
+            .unwrap_or(0);
+        for sample in row {
+            sample.step = step;
         }
+        previous = Some(ts);
+        rows = rest;
     }
     Ok(())
 }
@@ -273,7 +281,7 @@ mod tests {
     }
 
     #[test]
-    fn sd_interval_is_only_a_per_file_fallback() -> Result<()> {
+    fn intervals_follow_local_cadence_including_short_files() -> Result<()> {
         let short = tempfile::NamedTempFile::new()?;
         let regular = tempfile::NamedTempFile::new()?;
         std::fs::write(
@@ -285,21 +293,20 @@ mod tests {
             "DateTime,UV\n2025-07-02 11:00,3\n2025-07-02 11:01,4\n2025-07-02 11:02,5\n",
         )?;
         let paths = [short.path().into(), regular.path().into()];
-        let a = read(&paths, 300)?;
-        let b = read(&paths, 600)?;
+        let a = read(&paths)?;
         assert_eq!(
             a.data.iter().map(|p| p.step).collect::<Vec<_>>(),
             [300, 300, 60, 60, 60]
         );
+        std::fs::write(short.path(), "DateTime,UV\n2025-07-02 10:00,1\n")?;
+        std::fs::write(
+            regular.path(),
+            "DateTime,UV\n2025-07-02 11:11,4\n2025-07-02 11:06,3\n2025-07-02 11:01,2\n2025-07-02 11:00,1\n2025-07-02 11:00,1\n",
+        )?;
+        let b = read(&paths)?;
         assert_eq!(
             b.data.iter().map(|p| p.step).collect::<Vec<_>>(),
-            [600, 600, 60, 60, 60]
-        );
-        assert!(
-            a.data
-                .iter()
-                .zip(&b.data)
-                .all(|(x, y)| x.ts == y.ts && x.value == y.value)
+            [0, 60, 60, 60, 300, 300]
         );
         Ok(())
     }
@@ -313,7 +320,7 @@ mod tests {
             "DateTime(UTC),Solar Rad(w/m2),Piezo Daily Rain(mm)\n2025/01/02 12:00,120,1,\n2025/01/02 12:01,130,1\n2025/01/02 12:02,135,2\n",
         )?;
         std::fs::write(other.path(), "DateTime,Unsupported\n2025/01/02 12:03,1\n")?;
-        let p = read(&[file.path().into(), other.path().into()], 1800)?;
+        let p = read(&[file.path().into(), other.path().into()])?;
         assert_eq!(p.data.len(), 6);
         assert_eq!(p.data[0].step, 60);
         assert_eq!(p.data[0].ts % 86400, 43200);
@@ -327,7 +334,7 @@ mod tests {
             file.path(),
             "\u{feff}Date;Time;Outdoor Temperature(°F);Wind (m/s);Mystery\n2025-01-02;13:00;50;2,5;12\n2025-10-26;02:00;56;1;2\n",
         )?;
-        let preview = read(&[file.path().into()], 60)?;
+        let preview = read(&[file.path().into()])?;
         assert_eq!(preview.unknown, ["Mystery"]);
         assert_eq!(preview.skipped, 1);
         assert_eq!(preview.data.len(), 2);

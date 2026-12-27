@@ -1,5 +1,10 @@
 //! Keep the database selector beside the instance lock, outside the selected file.
-use crate::{App, db, settings::Settings, weather::Lang, worker::Bus};
+use crate::{
+    App, db,
+    settings::Settings,
+    weather::Lang,
+    worker::{Bus, Event},
+};
 use anyhow::{Context, Result, ensure};
 use std::{
     fs,
@@ -45,7 +50,7 @@ fn active(root: &Path) -> Result<(PathBuf, Settings)> {
             path.display()
         );
         if path.file_name().is_some_and(|name| name == FILE_NAME) {
-            db::migrate(&mut validated(&path, Lang::En)?)?;
+            prepare_archive(&path, Lang::En)?;
             let settings = Settings::load(&path)?;
             return Ok((path, settings));
         }
@@ -86,6 +91,20 @@ fn validated(path: &Path, lang: Lang) -> Result<rusqlite::Connection> {
     Ok(conn)
 }
 
+fn prepare_archive(path: &Path, lang: Lang) -> Result<()> {
+    // Let SQLite recover before checking the file. Never remove its journals.
+    let interrupted = ["-wal", "-journal"].iter().any(|suffix| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        fs::metadata(name).is_ok_and(|m| m.len() > 0)
+    });
+    let mut conn = validated(path, lang)?;
+    if interrupted {
+        db::check(&conn)?;
+    }
+    db::migrate(&mut conn)
+}
+
 fn select(root: &Path, folder: &Path, lang: Lang) -> Result<(PathBuf, Settings)> {
     ensure!(
         folder.is_absolute() && folder.is_dir(),
@@ -94,7 +113,7 @@ fn select(root: &Path, folder: &Path, lang: Lang) -> Result<(PathBuf, Settings)>
     );
     let path = folder.join(FILE_NAME);
     if path.try_exists()? {
-        db::migrate(&mut validated(&path, lang)?)?;
+        prepare_archive(&path, lang)?;
     } else {
         create(&path, lang, db::init)?;
     }
@@ -117,15 +136,31 @@ fn create(path: &Path, lang: Lang, write: impl FnOnce(&Path) -> Result<()>) -> R
             file.display()
         );
     }
-    let tmp = NamedTempFile::new_in(path.parent().context("Missing folder")?)?;
+    let folder = path.parent().context("Missing folder")?;
+    let tmp = NamedTempFile::new_in(folder)?;
     write(tmp.path())?;
+    // Only the main file is renamed. Reject a partial checkpoint instead of
+    // publishing a backup that still depends on a temporary WAL filename.
+    let conn = validated(tmp.path(), lang)?;
+    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+    ensure!(busy == 0, "Neúplná databáze / Incomplete database");
+    db::check(&conn)?;
+    conn.close().map_err(|(_, e)| e)?;
     tmp.as_file().sync_all()?;
     tmp.persist_noclobber(path)?;
+    #[cfg(unix)]
+    fs::File::open(folder)?.sync_all()?;
     Ok(())
 }
 
 fn snapshot(source: &Path, dest: &Path, lang: Lang) -> Result<()> {
-    validated(source, lang)?.backup("main", dest, None::<fn(rusqlite::backup::Progress)>)?;
+    let db = validated(source, lang)?;
+    // Hold a stable read snapshot. Otherwise a busy station could restart the
+    // backup on every commit and delay shutdown indefinitely.
+    let tx = db.unchecked_transaction()?;
+    tx.query_row("SELECT 1 FROM sqlite_schema LIMIT 1", [], |_| Ok(()))?;
+    tx.backup("main", dest, None::<fn(rusqlite::backup::Progress)>)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -142,25 +177,53 @@ fn remember(root: &Path, path: PathBuf) -> Result<(PathBuf, Settings)> {
     serde_json::to_writer(&mut file, &path)?;
     file.as_file().sync_all()?;
     file.persist(root.join(SELECTOR))?;
+    #[cfg(unix)]
+    fs::File::open(root)?.sync_all()?;
     Ok((path, settings))
 }
 
 pub struct Storage {
     pub root: PathBuf,
     task: Option<JoinHandle<Result<(PathBuf, Settings)>>>,
+    job: Option<JoinHandle<()>>,
 }
 
 impl Storage {
     pub fn new(root: PathBuf) -> Self {
-        Self { root, task: None }
+        Self {
+            root,
+            task: None,
+            job: None,
+        }
     }
 
     pub fn switching(&self) -> bool {
         self.task.is_some()
     }
+
+    pub fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+}
+
+impl Drop for Storage {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            let _ = task.join();
+        }
+        if let Some(job) = self.job.take() {
+            let _ = job.join();
+        }
+    }
 }
 
 impl App {
+    pub fn run_job(&mut self, job: impl FnOnce(&Path) -> Result<Event> + Send + 'static) {
+        if !self.storage.busy() && !self.storage.switching() {
+            self.storage.job = Some(self.bus.task(job));
+        }
+    }
+
     pub fn switch_database(&mut self, folder: PathBuf) {
         let root = self.storage.root.clone();
         let lang = self.edit.lang;
@@ -178,6 +241,19 @@ impl App {
     }
 
     pub fn poll_storage(&mut self) {
+        if self
+            .storage
+            .job
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished)
+            && self.storage.job.take().unwrap().join().is_err()
+        {
+            self.error = self
+                .edit
+                .lang
+                .t("Úloha byla přerušena.", "Task interrupted.")
+                .into();
+        }
         let Some(task) = &self.storage.task else {
             return;
         };
@@ -206,7 +282,8 @@ impl App {
                 self.query.end = 0;
                 self.clear_date();
                 self.last_packet = 0;
-                self.confirm = false;
+                self.cleanup = None;
+                self.health = Default::default();
                 self.edit = cfg.clone();
                 self.cfg = cfg;
                 self.forecast = Default::default();

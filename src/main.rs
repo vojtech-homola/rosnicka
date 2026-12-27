@@ -179,8 +179,8 @@ struct App {
     progress: Option<(usize, usize, usize)>,
     sync_error: String,
     pending: Option<sd::Preview>,
-    busy: bool,
-    confirm: bool,
+    cleanup: Option<String>,
+    health: ui::Health,
     date: String,
     calendar_day: Option<chrono::NaiveDate>,
     brand: egui::TextureHandle,
@@ -244,8 +244,8 @@ impl App {
             notice,
             error: String::new(),
             pending: None,
-            busy: false,
-            confirm: false,
+            cleanup: None,
+            health: Default::default(),
             date: String::new(),
             calendar_day: None,
             brand,
@@ -311,6 +311,7 @@ impl App {
         self.edit.save(&self.bus.path)?;
         self.edit.recovered = self.edit.unavailable_provider.is_some();
         self.cfg = self.edit.clone();
+        self.health.invalidate();
         self.keys_changed = false;
         self.configure();
         self.notice = self
@@ -338,7 +339,7 @@ impl App {
         for event in self.events.try_iter() {
             match event {
                 Event::Received(at) => {
-                    if at - self.last_packet > 600
+                    if at - self.last_packet > MAX_GAP
                         && self.last_packet > 0
                         && let Some(s) = &self.sync
                     {
@@ -348,12 +349,12 @@ impl App {
                     changed = true;
                 }
                 Event::Changed => changed = true,
+                Event::Health(result) => self.health.finish(result),
                 Event::Listener(Ok(port)) => self.port = Some(port),
                 Event::Listener(Err(e)) => self.listen_error = e,
                 Event::Failed(s) => self.error = s,
                 Event::TaskFailed(s) => {
                     self.error = s;
-                    self.busy = false;
                 }
                 Event::View(v) => {
                     if v.query == self.query {
@@ -362,27 +363,29 @@ impl App {
                 }
                 Event::Preview(p) => {
                     self.pending = Some(p);
-                    self.busy = false;
                 }
                 Event::Imported(n) => {
+                    self.health.invalidate();
                     self.notice = format!("{} ∙ {n}", t.t("Přidáno hodnot", "Values added"));
                     changed = true;
-                    self.busy = false;
                 }
                 Event::Compacted(n) => {
+                    self.health.invalidate();
                     self.notice = format!("{} ∙ {n}", t.t("Sloučeno hodnot", "Values compacted"));
                     changed = true;
-                    self.busy = false;
                 }
                 Event::BackedUp => {
                     self.notice = t.t("Uloženo", "Saved").into();
-                    self.busy = false;
                 }
                 Event::Sync(i, n, k) => {
+                    if i == n {
+                        self.health.invalidate();
+                    }
                     self.progress = Some((i, n, k));
                     self.sync_error.clear();
                 }
                 Event::SyncError(e) => {
+                    self.health.invalidate();
                     self.sync_error = e;
                     self.progress = None;
                 }
@@ -393,6 +396,17 @@ impl App {
         }
     }
 }
+impl Drop for App {
+    fn drop(&mut self) {
+        // Stop new writes and drain accepted packets. Storage joins the
+        // foreground job and any folder switch before the instance lock exits.
+        self.sync = None;
+        if let Some(listener) = self.listener.take() {
+            listener.stop();
+        }
+    }
+}
+
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.events();

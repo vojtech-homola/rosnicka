@@ -1,9 +1,8 @@
-use crate::{
-    db::{self, DAY},
-    weather::*,
-};
+mod coverage;
+use crate::{db, weather::*};
 use anyhow::{Result, bail, ensure};
 use chrono::DateTime;
+pub use coverage::{HORIZON, Report, assess, defer, plan};
 use reqwest::blocking::Client;
 use serde_json::Value;
 use std::time::Duration;
@@ -62,75 +61,24 @@ impl Window {
     }
 }
 
-// Plan newest first, leaving a little room for publication lag. Track
-// successful windows (including empty ones), never an unsuccessful request.
-pub fn plan(
-    db: &rusqlite::Connection,
-    mac: &str,
-    at: i64,
-    days: i64,
-    force: bool,
-) -> Result<Vec<Window>> {
-    let mut windows: Vec<Window> = vec![];
-    let mut stmt =
-        db.prepare("SELECT through,step,checked FROM fetched WHERE day=? AND station=?")?;
-    let end = at - 900;
-    for offset in 0..days {
-        let start = (end / DAY - offset) * DAY;
-        let until = (start + DAY - 1).min(end);
-        let (step, max_days) = match at - start {
-            n if n <= 90 * DAY => (300, 1),
-            n if n <= 365 * DAY => (1800, 7),
-            n if n <= 730 * DAY => (14400, 28),
-            _ => (DAY, 360),
-        };
-        if !force
-            && let Some((through, res, checked)) = stmt
-                .query_map(rusqlite::params![start, mac], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)?,
-                    ))
-                })?
-                .next()
-                .transpose()?
-            && through >= until
-            && res <= step
-            && (at - start > 2 * DAY || at - checked < 6 * 3600)
-        {
-            continue;
-        }
-        if let Some(last) = windows.last_mut()
-            && last.step == step
-            && last.start == start + DAY
-            && last.end - start < max_days * DAY
-        {
-            last.start = start;
-        } else {
-            windows.push(Window {
-                start,
-                end: until,
-                step,
-            });
-        }
-    }
-    Ok(windows)
-}
-
 pub fn store(
     db: &mut rusqlite::Connection,
     mac: &str,
     window: Window,
     data: &[Sample],
 ) -> Result<usize> {
-    let added = db::insert(db, data)?;
-    for day in (window.start..=window.end).step_by(DAY as usize) {
-        db.execute(
-            "INSERT OR REPLACE INTO fetched(day,through,step,station,checked) VALUES(?,?,?,?,?)",
-            rusqlite::params![day, window.end.min(day + DAY - 1), window.step, mac, now()],
-        )?;
-    }
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let added = db::insert_rows(&tx, data)?;
+    let checked = now();
+    tx.execute("INSERT INTO history_requests(station,start,until,step,checked,recovered) VALUES(?,?,?,?,?,?)
+        ON CONFLICT(station,start,until,step) DO UPDATE SET checked=excluded.checked,
+            recovered=coalesce(excluded.recovered,history_requests.recovered)",
+        rusqlite::params![mac,window.start,window.end,window.step,checked,(added>0).then_some(checked)])?;
+    tx.execute(
+        "DELETE FROM history_failures WHERE station=? AND start>=? AND until<=? AND step>=?",
+        rusqlite::params![mac, window.start, window.end, window.step],
+    )?;
+    tx.commit()?;
     Ok(added)
 }
 pub fn client() -> Result<Client> {
@@ -140,7 +88,14 @@ pub fn client() -> Result<Client> {
         .timeout(Duration::from_secs(30))
         .build()?)
 }
-pub fn fetch(client: &Client, keys: &Keys, mac: &str, window: Window) -> Result<Vec<Sample>> {
+// A bad time range must not abort recovery of older ranges. Authentication
+// and transport errors apply to the entire run and use the worker backoff.
+pub enum History {
+    Readings(Vec<Sample>),
+    InvalidRange(anyhow::Error),
+}
+
+pub fn fetch(client: &Client, keys: &Keys, mac: &str, window: Window) -> Result<History> {
     let date = |t| {
         DateTime::from_timestamp(t, 0)
             .unwrap()
@@ -169,13 +124,20 @@ pub fn fetch(client: &Client, keys: &Keys, mac: &str, window: Window) -> Result<
         .and_then(|r| r.error_for_status())
         .and_then(|r| r.json::<Value>())
         .map_err(|e| e.without_url())?;
-    parse(&response, window)
+    history(&response, window)
 }
 
-fn parse(v: &Value, window: Window) -> Result<Vec<Sample>> {
+fn history(v: &Value, window: Window) -> Result<History> {
     if v["code"] != 0 && v["code"] != "0" {
         bail!("Ecowitt #{}", v["code"].as_i64().unwrap_or(-1));
     }
+    Ok(match parse(v, window) {
+        Ok(readings) => History::Readings(readings),
+        Err(e) => History::InvalidRange(e),
+    })
+}
+
+fn parse(v: &Value, window: Window) -> Result<Vec<Sample>> {
     let data = &v["data"];
     if data.as_array().is_some_and(Vec::is_empty) {
         return Ok(vec![]);
@@ -183,6 +145,12 @@ fn parse(v: &Value, window: Window) -> Result<Vec<Sample>> {
     ensure!(data.is_object(), "Ecowitt: data");
     let mut result = vec![];
     let mut matched = data.as_object().unwrap().is_empty();
+    let mut has_entries = false;
+    let mut in_range = false;
+    // At a clipped edge the service can label an aggregate by either
+    // endpoint of its bucket. Preserve that real timestamp unchanged.
+    let start = window.start - window.step + 1;
+    let end = (window.end + window.step - 1).min(now() + 300);
     for m in METRICS {
         let (group, field) = m.cloud.split_once('.').unwrap();
         let channel = if field == "1_hour" && data[group][field].is_null() {
@@ -203,10 +171,12 @@ fn parse(v: &Value, window: Window) -> Result<Vec<Sample>> {
         };
         matched = true;
         for (t, reading) in list {
+            has_entries = true;
             let Ok(ts) = t.parse::<i64>() else { continue };
-            if ts < window.start - DAY || ts > (window.end + DAY).min(now() + 300) {
+            if ts < start || ts > end {
                 continue;
             }
+            in_range = true;
             if let Some(value) = reading
                 .as_f64()
                 .or_else(|| reading.as_str()?.parse().ok())
@@ -223,14 +193,21 @@ fn parse(v: &Value, window: Window) -> Result<Vec<Sample>> {
         }
     }
     ensure!(matched, "Ecowitt: data/list");
+    // A shifted or malformed response says nothing about the requested range.
+    // Fail before store() so it remains eligible for recovery.
+    ensure!(
+        !has_entries || in_range,
+        "Ecowitt: měření mimo požadované období / Readings outside requested period"
+    );
     Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use db::DAY;
     #[test]
-    fn history() -> Result<()> {
+    fn history_response() -> Result<()> {
         let w = Window {
             start: 0,
             end: 300,
@@ -242,16 +219,40 @@ mod tests {
         )?;
         assert_eq!(values.len(), 1);
         assert_eq!(values[0].value, -1.4);
-        assert!(parse(&serde_json::json!({"code":40001}), w).is_err());
+        assert!(parse(&serde_json::json!({"code":0,"data":{"outdoor":{"temperature":{"list":{"3600":"11","3900":"12"}}}}}), w).is_err());
+        assert!(history(&serde_json::json!({"code":40001}), w).is_err());
         Ok(())
     }
+    #[test]
+    fn clipped_request_accepts_a_bucket_label_but_rejects_a_shifted_payload() -> Result<()> {
+        let w = Window {
+            start: 1_700_000_401,
+            end: 1_700_000_999,
+            step: 1800,
+        };
+        let bucket = w.start.div_euclid(w.step) * w.step;
+        let response = |ts: i64| serde_json::json!({"code":0,"data":{"outdoor":{"temperature":{"list":{ts.to_string():"11"}}}}});
+        for ts in [bucket, bucket + w.step] {
+            let History::Readings(values) = history(&response(ts), w)? else {
+                panic!("unexpectedly rejected a bucket endpoint");
+            };
+            assert_eq!(values.len(), 1);
+            assert_eq!((values[0].ts, values[0].step), (ts, 1800));
+        }
+        assert!(matches!(
+            history(&response(w.start + 3600), w)?,
+            History::InvalidRange(_)
+        ));
+        Ok(())
+    }
+
     #[test]
     fn missing_windows() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("db");
         db::init(&path)?;
         let mut db = db::open(&path)?;
-        let at = now() / DAY * DAY + 5000;
+        let at = now() + 60;
         let windows = plan(&db, "test", at, 1460, false)?;
         assert_eq!(windows.first().unwrap().end, at - 900);
         for pair in windows.windows(2) {

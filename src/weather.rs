@@ -5,6 +5,8 @@ use std::collections::HashMap;
 // Interpret local station times and display all observations and forecasts in Prague.
 pub const LOCAL_TZ: chrono_tz::Tz = chrono_tz::Europe::Prague;
 
+pub const MAX_GAP: i64 = 330;
+
 pub const LAN: i64 = 0;
 pub const SD: i64 = 1;
 pub const CLOUD: i64 = 2;
